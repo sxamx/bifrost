@@ -775,9 +775,109 @@ function recordUsageLog(db: DatabaseSync, entry: UsageLogEntryInput): void {
 function safeRecordUsageLog(db: DatabaseSync, entry: UsageLogEntryInput): void {
   try {
     recordUsageLog(db, entry);
-  } catch {
-    // Isolate SQLite / FK errors (e.g., user deleted mid-stream) to prevent Node 24 crashes
+  } catch (err) {
+    // Isolate SQLite / FK errors (e.g., user deleted mid-stream) to prevent Node 24 crashes,
+    // while emitting a redacted diagnostic line to stderr so write failures are never silent.
+    const msg = scrubSecretsFromText(err instanceof Error ? err.message : String(err));
+    process.stderr.write(
+      `[Bifrost][warn] Failed to persist usage_logs entry for "${entry.modelFullId}": ${msg}\n`,
+    );
   }
+}
+
+interface SseClientErrorInfo {
+  status: number | null;
+  type: string;
+  code: string | number | null;
+  message: string;
+}
+
+const NON_RETRYABLE_SSE_CLIENT_STATUSES = new Set<number>([400, 404, 413, 415, 422]);
+
+function classifyNonRetryableSseClientError(
+  rawError: unknown,
+  rawSecret?: string | null,
+): SseClientErrorInfo | null {
+  if (!rawError || typeof rawError !== 'object' || Array.isArray(rawError)) {
+    return null;
+  }
+  const errObj = rawError as Record<string, unknown>;
+
+  const parseNumericStatus = (val: unknown): number | null => {
+    if (typeof val === 'number' && Number.isInteger(val)) return val;
+    if (typeof val === 'string' && /^\d{3}$/.test(val.trim())) return Number(val.trim());
+    return null;
+  };
+
+  const numericStatus = parseNumericStatus(errObj.status) ?? parseNumericStatus(errObj.code);
+  const rawType = typeof errObj.type === 'string' ? errObj.type.trim().toLowerCase() : '';
+  const rawCodeStr = typeof errObj.code === 'string' ? errObj.code.trim().toLowerCase() : '';
+
+  // Auth (401/403), rate limit (429), and server (5xx) errors MUST remain retryable key failures
+  if (
+    numericStatus === 401 ||
+    numericStatus === 403 ||
+    numericStatus === 429 ||
+    (numericStatus !== null && numericStatus >= 500)
+  ) {
+    return null;
+  }
+  if (
+    rawType === 'authentication_error' ||
+    rawType === 'permission_error' ||
+    rawType === 'rate_limit_error' ||
+    rawType === 'tokens' ||
+    rawType === 'server_error' ||
+    rawType === 'api_error' ||
+    rawType === 'overloaded_error' ||
+    rawCodeStr.includes('rate_limit') ||
+    rawCodeStr.includes('insufficient_quota') ||
+    rawCodeStr.includes('invalid_api_key') ||
+    rawCodeStr.includes('authentication') ||
+    rawCodeStr.includes('unauthorized') ||
+    rawCodeStr.includes('forbidden')
+  ) {
+    return null;
+  }
+
+  const isNonRetryableStatus =
+    numericStatus !== null && NON_RETRYABLE_SSE_CLIENT_STATUSES.has(numericStatus);
+  const isNonRetryableType =
+    rawType === 'invalid_request_error' ||
+    rawType === 'invalid_request' ||
+    rawType === 'bad_request_error' ||
+    rawType === 'bad_request' ||
+    rawType === 'unprocessable_entity';
+
+  if (!isNonRetryableStatus && !isNonRetryableType) {
+    return null;
+  }
+
+  const rawMessage =
+    typeof errObj.message === 'string' && errObj.message.trim().length > 0
+      ? errObj.message.trim()
+      : typeof errObj.detail === 'string' && errObj.detail.trim().length > 0
+        ? errObj.detail.trim()
+        : `Upstream provider rejected the request (${numericStatus ?? rawType}).`;
+
+  const safeMessage = redactWithRawSecret(rawMessage, rawSecret).slice(0, 500);
+  const safeType =
+    typeof errObj.type === 'string' && errObj.type.trim().length > 0
+      ? errObj.type.trim().slice(0, 64)
+      : 'invalid_request_error';
+  const safeCode: string | number | null =
+    typeof errObj.code === 'number' && Number.isFinite(errObj.code)
+      ? errObj.code
+      : typeof errObj.code === 'string' && errObj.code.trim().length > 0
+        ? redactWithRawSecret(errObj.code.trim(), rawSecret).slice(0, 64)
+        : numericStatus;
+
+  return {
+    status: numericStatus,
+    type: safeType,
+    code: safeCode,
+    message: safeMessage,
+  };
 }
 
 function safeUpdateKeyHealthy(
@@ -2460,6 +2560,7 @@ export async function executeChatCompletions(options: {
               let sawDone = false;
               let sawFinishReason = false;
               let streamFailureReason: string | null = null;
+              let nonRetryableClientError: SseClientErrorInfo | null = null;
 
               // Per-connection usage counters (DEEP-08): cumulative usage chunks use Math.max
               // and are added to running totals ONCE when this connection finishes.
@@ -2505,10 +2606,18 @@ export async function executeChatCompletions(options: {
                 }
 
                 if (parsed.error) {
-                  streamFailureReason = redactWithRawSecret(
-                    JSON.stringify(parsed.error),
+                  const clientErr = classifyNonRetryableSseClientError(
+                    parsed.error,
                     currentRawSecret,
-                  ).slice(0, 300);
+                  );
+                  if (clientErr) {
+                    nonRetryableClientError = clientErr;
+                  } else {
+                    streamFailureReason = redactWithRawSecret(
+                      JSON.stringify(parsed.error),
+                      currentRawSecret,
+                    ).slice(0, 300);
+                  }
                   return false;
                 }
 
@@ -2737,7 +2846,8 @@ export async function executeChatCompletions(options: {
                     clientAborted ||
                     sawDone ||
                     quotaCutMidStream ||
-                    streamFailureReason !== null
+                    streamFailureReason !== null ||
+                    nonRetryableClientError !== null
                   ) {
                     break;
                   }
@@ -2747,7 +2857,8 @@ export async function executeChatCompletions(options: {
                   !clientAborted &&
                   !sawDone &&
                   !quotaCutMidStream &&
-                  streamFailureReason === null
+                  streamFailureReason === null &&
+                  nonRetryableClientError === null
                 ) {
                   if (buffer.trim().length > 0) {
                     for (const remainingLine of buffer.split('\n')) {
@@ -2756,7 +2867,12 @@ export async function executeChatCompletions(options: {
                       }
                     }
                   }
-                  if (!sawDone && !quotaCutMidStream && streamFailureReason === null) {
+                  if (
+                    !sawDone &&
+                    !quotaCutMidStream &&
+                    streamFailureReason === null &&
+                    nonRetryableClientError === null
+                  ) {
                     flushEventData();
                   }
                 }
@@ -2842,8 +2958,73 @@ export async function executeChatCompletions(options: {
                 break;
               }
 
+              if (nonRetryableClientError !== null) {
+                const clientErr: SseClientErrorInfo = nonRetryableClientError;
+                const errEndMs = now();
+                const errSec = Math.floor(errEndMs / 1000);
+                safeWriteSystemLog(
+                  db,
+                  'warn',
+                  'system',
+                  `Upstream SSE client error (${clientErr.status ?? clientErr.type}) on "${modelFullId}" (${providerId}): ${clientErr.message}`,
+                  {
+                    providerId,
+                    modelFullId,
+                    keyId: currentKey.id,
+                    httpStatus: clientErr.status,
+                    errorType: clientErr.type,
+                    errorCode: clientErr.code,
+                  },
+                  errSec,
+                );
+
+                const hasAnyPartialOutput =
+                  contentCharsTotal > 0 || reasoningCharsTotal > 0 || toolCallCharsAccumulated > 0;
+                const resolvedClientErr = applySelectiveTokenFallbacks({
+                  promptTokens: totalPromptTokens,
+                  completionTokens: totalCompletionTokens,
+                  reasoningTokens: totalReasoningTokens,
+                  cachedTokens: totalCachedTokens,
+                  estimatedPromptTokens: hasAnyPartialOutput ? estimatedPromptTokens : 0,
+                  contentChars: contentCharsTotal,
+                  reasoningChars: reasoningCharsTotal,
+                  toolCallChars: toolCallCharsAccumulated,
+                  wasHttp200: false,
+                });
+
+                safeRecordUsageLog(db, {
+                  userId,
+                  providerId,
+                  providerKeyId: currentKey.id,
+                  internalApiKeyId,
+                  modelFullId,
+                  promptTokens: resolvedClientErr.promptTokens,
+                  completionTokens: resolvedClientErr.completionTokens,
+                  reasoningTokens: resolvedClientErr.reasoningTokens,
+                  cachedTokens: resolvedClientErr.cachedTokens,
+                  ttftMs,
+                  durationMs: Math.max(1, errEndMs - startMs),
+                  status: 'error',
+                  errorType: classifyFailureErrorType('upstream', contractFlags),
+                  createdAt: errSec,
+                });
+
+                const errFrame = {
+                  error: {
+                    message: clientErr.message,
+                    type: clientErr.type,
+                    code: clientErr.code ?? 'invalid_request_error',
+                  },
+                };
+                safeEnqueue(encoder.encode(`data: ${JSON.stringify(errFrame)}\n\n`));
+                safeEnqueue(encoder.encode('data: [DONE]\n\n'));
+                break;
+              }
+
               const completedCleanly =
-                streamFailureReason === null && (sawDone || sawFinishReason || quotaCutMidStream);
+                streamFailureReason === null &&
+                nonRetryableClientError === null &&
+                (sawDone || sawFinishReason || quotaCutMidStream);
 
               if (completedCleanly) {
                 const endMs = now();
