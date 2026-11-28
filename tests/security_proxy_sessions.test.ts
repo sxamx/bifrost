@@ -454,9 +454,10 @@ describe('Ola 2 — Reverse Proxy HTTPS (Caddy), Secure Cookies, CSRF & Security
 
   it('allows browser-verified Sec-Fetch-Site: same-origin HTTPS requests behind a TLS proxy even when trustProxy=false, while blocking forged/mismatched origins', async () => {
     const tmpDir = makeTempDir();
+    let db: ReturnType<typeof openDatabase> | null = null;
     try {
       const { key: masterKey } = resolveMasterKey({ dataDir: tmpDir, envMasterKey: undefined });
-      const db = openDatabase(path.join(tmpDir, 'bifrost.db'));
+      db = openDatabase(path.join(tmpDir, 'bifrost.db'));
       const app = createApp({ db, masterKey, trustProxy: false });
       const { adminCookie } = await setupAdminAndGuest(app, db);
 
@@ -543,9 +544,8 @@ describe('Ola 2 — Reverse Proxy HTTPS (Caddy), Secure Cookies, CSRF & Security
         body: JSON.stringify({ name: 'Downgrade Should Fail' }),
       });
       assert.equal(schemeDowngrade.status, 403);
-
-      db.close();
     } finally {
+      db?.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

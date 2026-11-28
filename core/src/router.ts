@@ -778,10 +778,15 @@ function safeRecordUsageLog(db: DatabaseSync, entry: UsageLogEntryInput): void {
   } catch (err) {
     // Isolate SQLite / FK errors (e.g., user deleted mid-stream) to prevent Node 24 crashes,
     // while emitting a redacted diagnostic line to stderr so write failures are never silent.
-    const msg = scrubSecretsFromText(err instanceof Error ? err.message : String(err));
-    process.stderr.write(
-      `[Bifrost][warn] Failed to persist usage_logs entry for "${entry.modelFullId}": ${msg}\n`,
-    );
+    try {
+      const rawErrMsg = err instanceof Error ? err.message : String(err);
+      const safeLine = scrubSecretsFromText(
+        `[Bifrost][warn] Failed to persist usage_logs entry for "${entry.modelFullId}": ${rawErrMsg}\n`,
+      );
+      process.stderr.write(safeLine);
+    } catch {
+      // Never propagate stderr/coercion failures out of safeRecordUsageLog
+    }
   }
 }
 
@@ -863,7 +868,7 @@ function classifyNonRetryableSseClientError(
   const safeMessage = redactWithRawSecret(rawMessage, rawSecret).slice(0, 500);
   const safeType =
     typeof errObj.type === 'string' && errObj.type.trim().length > 0
-      ? errObj.type.trim().slice(0, 64)
+      ? redactWithRawSecret(errObj.type.trim(), rawSecret).slice(0, 64)
       : 'invalid_request_error';
   const safeCode: string | number | null =
     typeof errObj.code === 'number' && Number.isFinite(errObj.code)

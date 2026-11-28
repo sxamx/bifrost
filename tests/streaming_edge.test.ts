@@ -1450,7 +1450,7 @@ describe('Ola 3 — Streaming SSE edge cases, anti-crash Node 24, selective fall
     }
   });
 
-  it('still marks key failed and fails over when inline SSE error is 429 or 5xx', async () => {
+  it('still marks key failed and fails over when inline SSE error is 429, 5xx, or 401/invalid_api_key', async () => {
     const db = openDatabase(':memory:');
     const masterKey = randomBytes(32);
     const registry = new DrainingRegistry();
@@ -1465,6 +1465,8 @@ describe('Ola 3 — Streaming SSE edge cases, anti-crash Node 24, selective fall
         keys: [
           { id: 'k-rl-1', label: 'Key 1', secret: 'sk-key-one-1111111111' },
           { id: 'k-rl-2', label: 'Key 2', secret: 'sk-key-two-2222222222' },
+          { id: 'k-rl-3', label: 'Key 3', secret: 'sk-key-three-3333333333' },
+          { id: 'k-rl-4', label: 'Key 4', secret: 'sk-key-four-4444444444' },
         ],
       });
 
@@ -1480,6 +1482,28 @@ describe('Ola 3 — Streaming SSE edge cases, anti-crash Node 24, selective fall
               error: { message: 'Rate limit exceeded', type: 'rate_limit_error', code: 429 },
             })}\n\n`;
             return new Response(rlSse, {
+              status: 200,
+              headers: { 'Content-Type': 'text/event-stream' },
+            });
+          }
+          if (calls === 2) {
+            const srvSse = `data: ${JSON.stringify({
+              error: { message: 'Internal upstream failure', type: 'server_error', code: 500 },
+            })}\n\n`;
+            return new Response(srvSse, {
+              status: 200,
+              headers: { 'Content-Type': 'text/event-stream' },
+            });
+          }
+          if (calls === 3) {
+            const authSse = `data: ${JSON.stringify({
+              error: {
+                message: 'Invalid API key',
+                type: 'authentication_error',
+                code: 'invalid_api_key',
+              },
+            })}\n\n`;
+            return new Response(authSse, {
               status: 200,
               headers: { 'Content-Type': 'text/event-stream' },
             });
@@ -1501,23 +1525,26 @@ describe('Ola 3 — Streaming SSE edge cases, anti-crash Node 24, selective fall
         requestBody: {
           model: fix.modelFullId,
           stream: true,
-          messages: [{ role: 'user', content: 'Retry on 429' }],
+          messages: [{ role: 'user', content: 'Retry on 429, 500, and 401' }],
         },
       });
 
       assert.equal(res.status, 200);
       const bodyText = await res.text();
-      assert.equal(calls, 2);
+      assert.equal(calls, 4);
       assert.ok(bodyText.includes('Recovered!'));
 
-      const k1 = db.prepare(`SELECT status FROM provider_keys WHERE id = 'k-rl-1'`).get() as {
-        status: string;
-      };
-      const k2 = db.prepare(`SELECT status FROM provider_keys WHERE id = 'k-rl-2'`).get() as {
-        status: string;
-      };
-      assert.equal(k1.status, 'rate_limited');
-      assert.equal(k2.status, 'active');
+      const statuses = new Map(
+        (
+          db
+            .prepare(`SELECT id, status FROM provider_keys ORDER BY id ASC`)
+            .all() as Array<{ id: string; status: string }>
+        ).map((r) => [r.id, r.status]),
+      );
+      assert.equal(statuses.get('k-rl-1'), 'rate_limited');
+      assert.equal(statuses.get('k-rl-2'), 'rate_limited');
+      assert.equal(statuses.get('k-rl-3'), 'rate_limited');
+      assert.equal(statuses.get('k-rl-4'), 'active');
     } finally {
       db.close();
     }
@@ -1573,6 +1600,36 @@ describe('Ola 3 — Streaming SSE edge cases, anti-crash Node 24, selective fall
         stderrText.includes('Failed to persist usage_logs entry'),
         `Expected diagnostic warning on stderr, got: ${stderrText}`,
       );
+
+      // Even if process.stderr.write throws synchronously (e.g. EPIPE), safeRecordUsageLog must never crash
+      (process.stderr as { write: typeof process.stderr.write }).write = (() => {
+        throw new Error('EPIPE');
+      }) as typeof process.stderr.write;
+
+      const resWithBrokenStderr = await executeChatCompletions({
+        db,
+        masterKey,
+        registry,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              choices: [{ index: 0, message: { role: 'assistant', content: 'Still alive' }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 10, completion_tokens: 5 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        now: () => clockMs,
+        userId: fix.userId,
+        modelFullId: fix.modelFullId,
+        modelId: fix.modelId,
+        providerRow: fix.providerRow,
+        requestBody: {
+          model: fix.modelFullId,
+          stream: false,
+          messages: [{ role: 'user', content: 'Hi again' }],
+        },
+      });
+      assert.equal(resWithBrokenStderr.status, 200);
     } finally {
       (process.stderr as { write: typeof process.stderr.write }).write = origStderrWrite;
       db.close();
