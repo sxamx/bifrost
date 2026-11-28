@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { decryptSecret } from './crypto.js';
 import { writeSystemLog } from './db.js';
 import { isEarlyRequest429Burst } from './metrics/adaptive-quota.js';
+import { recordQuotaCalibrationObservation } from './metrics/quota-calibration.js';
 import { scrubSecretsFromText } from './metrics/redact.js';
 import {
   type NodeMode,
@@ -2006,6 +2007,14 @@ export async function executeChatCompletions(options: {
             createdAt: endSec,
           });
 
+          if (!contractError) {
+            recordQuotaCalibrationObservation(db, {
+              providerId,
+              nowSec: endSec,
+              exhaustedAllKeys: false,
+            });
+          }
+
           const responsePayload = {
             ...data,
             model: modelFullId,
@@ -2063,6 +2072,14 @@ export async function executeChatCompletions(options: {
         errorType: classifyFailureErrorType(baseFailType, contractFlags),
         createdAt: failSec,
       });
+
+      if (lastStatus === 429) {
+        recordQuotaCalibrationObservation(db, {
+          providerId,
+          nowSec: failSec,
+          exhaustedAllKeys: true,
+        });
+      }
 
       return openAiErrorJson(
         `All configured keys for provider "${providerId}" failed (${lastErrorMsg}).`,
@@ -2369,6 +2386,13 @@ export async function executeChatCompletions(options: {
         errorType: classifyFailureErrorType(baseOpenErr, contractFlags),
         createdAt: failSec,
       });
+      if (lastStreamOpenStatus === 429) {
+        recordQuotaCalibrationObservation(db, {
+          providerId,
+          nowSec: failSec,
+          exhaustedAllKeys: true,
+        });
+      }
       return openAiErrorJson(
         `All configured keys for provider "${providerId}" failed to open stream.`,
         lastStreamOpenStatus === 429 ? 'rate_limit_error' : 'service_unavailable',
@@ -2917,6 +2941,14 @@ export async function executeChatCompletions(options: {
                   errorType: streamContractError,
                   createdAt: endSec,
                 });
+
+                if (!streamContractError) {
+                  recordQuotaCalibrationObservation(db, {
+                    providerId,
+                    nowSec: endSec,
+                    exhaustedAllKeys: false,
+                  });
+                }
 
                 break;
               }
@@ -3582,6 +3614,12 @@ export async function executeEmbeddings(options: {
           createdAt: endSec,
         });
 
+        recordQuotaCalibrationObservation(db, {
+          providerId,
+          nowSec: endSec,
+          exhaustedAllKeys: false,
+        });
+
         const responsePayload = {
           ...data,
           model: modelFullId,
@@ -3629,6 +3667,14 @@ export async function executeEmbeddings(options: {
       errorType: baseFailType,
       createdAt: failSec,
     });
+
+    if (lastStatus === 429) {
+      recordQuotaCalibrationObservation(db, {
+        providerId,
+        nowSec: failSec,
+        exhaustedAllKeys: true,
+      });
+    }
 
     return openAiErrorJson(
       `All configured keys for provider "${providerId}" failed (${lastErrorMsg}).`,

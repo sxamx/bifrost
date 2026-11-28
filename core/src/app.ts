@@ -46,12 +46,15 @@ import {
   type ActivityGroupBy,
   type ActivityRange,
   type MetricsRange,
+  type QuotaCalibrationGranularity,
+  type QuotaCalibrationRange,
   type SystemLogCategory,
   type SystemLogLevel,
   computeAdaptiveFreeQuotas,
   computePercentiles,
   getLatencyMetrics,
   getProviderErrorRates7d,
+  getQuotaCalibrationReport,
   getSpeedAndCacheMetrics,
   getSummaryMetrics,
   getTokenActivity,
@@ -3960,6 +3963,46 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
 
     const adaptive = computeAdaptiveFreeQuotas(db, nowSec);
     return c.json(adaptive);
+  });
+
+  const VALID_CALIBRATION_GRANULARITIES = new Set<string>(['hour', 'day']);
+  const VALID_CALIBRATION_RANGES = new Set<string>(['24h', '7d', '30d']);
+
+  app.get('/api/admin/quota-calibration', (c) => {
+    const user = c.get('user');
+    if (user.role !== 'admin') {
+      return c.json({ error: 'Administrator privileges required.' }, 403);
+    }
+
+    const rawGranularity = (c.req.query('granularity') ?? 'day').trim();
+    if (!VALID_CALIBRATION_GRANULARITIES.has(rawGranularity)) {
+      return c.json(
+        { error: 'Invalid granularity parameter. Expected one of: hour, day.' },
+        400,
+      );
+    }
+    const granularity = rawGranularity as QuotaCalibrationGranularity;
+
+    const defaultRange: QuotaCalibrationRange = granularity === 'hour' ? '24h' : '7d';
+    const rawRange = (c.req.query('range') ?? defaultRange).trim();
+    if (!VALID_CALIBRATION_RANGES.has(rawRange)) {
+      return c.json(
+        { error: 'Invalid range parameter. Expected one of: 24h, 7d, 30d.' },
+        400,
+      );
+    }
+    const range = rawRange as QuotaCalibrationRange;
+
+    const providerId = (c.req.query('providerId') ?? c.req.query('provider') ?? '').trim();
+
+    const report = getQuotaCalibrationReport(db, {
+      nowSec: nowSeconds(),
+      providerId: providerId || undefined,
+      granularity,
+      range,
+    });
+
+    return c.json(report);
   });
 
   app.get('/api/metrics/latency', (c) => {

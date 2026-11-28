@@ -554,4 +554,159 @@ describe('panel/src/api.ts', () => {
       expect(fetchMock).toHaveBeenCalledTimes(5);
     });
   });
+
+  describe('Admin Quota Calibration diagnostics (getQuotaCalibration)', () => {
+    it('builds query params, normalizes full report, and preserves null fields', async () => {
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({
+          granularity: 'day',
+          range: '7d',
+          tolerancePct: 10,
+          generatedAt: '2026-11-27T20:00:00.000Z',
+          summary: {
+            totalBuckets: 3,
+            evaluatedBuckets: 2,
+            greenCount: 1,
+            redCount: 1,
+            neutralCount: 1,
+            accuracyPct: 50,
+            meanAbsErrorPct: 30,
+          },
+          providers: [
+            {
+              providerId: 'openrouter',
+              providerName: 'OpenRouter',
+              unit: 'requests',
+              activeWindow: 'day',
+              summary: {
+                totalBuckets: 3,
+                evaluatedBuckets: 2,
+                greenCount: 1,
+                redCount: 1,
+                neutralCount: 1,
+                accuracyPct: 50,
+                meanAbsErrorPct: 30,
+              },
+              buckets: [
+                {
+                  bucketStart: 1795564800,
+                  bucketStartIso: '2026-11-26T00:00:00.000Z',
+                  label: '2026-11-26',
+                  unit: 'requests',
+                  predictedLimit: 100,
+                  latestPredictedLimit: 100,
+                  confidence: 'configured',
+                  usableKeysCount: 2,
+                  actualUsed: 100,
+                  allKeysExhausted: true,
+                  exhaustedAt: '2026-11-26T18:30:00.000Z',
+                  exhaustedUsed: 100,
+                  deltaPct: 0,
+                  status: 'green',
+                  updatedAt: '2026-11-26T18:30:00.000Z',
+                },
+                {
+                  bucketStart: 1795651200,
+                  bucketStartIso: '2026-11-27T00:00:00.000Z',
+                  label: '2026-11-27',
+                  unit: 'requests',
+                  predictedLimit: 100,
+                  latestPredictedLimit: 40,
+                  confidence: 'inferred',
+                  usableKeysCount: 2,
+                  actualUsed: 40,
+                  allKeysExhausted: true,
+                  exhaustedAt: '2026-11-27T12:00:00.000Z',
+                  exhaustedUsed: 40,
+                  deltaPct: -60,
+                  status: 'red',
+                  updatedAt: '2026-11-27T12:00:00.000Z',
+                },
+                {
+                  bucket_start: 1795478400,
+                  unit: 'requests',
+                  predicted_limit: null,
+                  latest_predicted_limit: null,
+                  actual_used: 15,
+                  all_keys_exhausted: false,
+                  exhausted_at: null,
+                  exhausted_used: null,
+                  delta_pct: null,
+                  status: 'neutral',
+                },
+              ],
+            },
+          ],
+        })
+      );
+
+      const report = await api.getQuotaCalibration({
+        providerId: 'openrouter',
+        granularity: 'day',
+        range: '7d',
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe('/api/admin/quota-calibration?providerId=openrouter&granularity=day&range=7d');
+      expect(init?.method).toBe('GET');
+
+      expect(report.granularity).toBe('day');
+      expect(report.range).toBe('7d');
+      expect(report.tolerancePct).toBe(10);
+      expect(report.summary).toEqual({
+        totalBuckets: 3,
+        evaluatedBuckets: 2,
+        greenCount: 1,
+        redCount: 1,
+        neutralCount: 1,
+        accuracyPct: 50,
+        meanAbsErrorPct: 30,
+      });
+      expect(report.providers).toHaveLength(1);
+      expect(report.providers[0]?.buckets[0]?.status).toBe('green');
+      expect(report.providers[0]?.buckets[1]?.status).toBe('red');
+      expect(report.providers[0]?.buckets[1]?.deltaPct).toBe(-60);
+      expect(report.providers[0]?.buckets[2]).toMatchObject({
+        predictedLimit: null,
+        latestPredictedLimit: null,
+        actualUsed: 15,
+        allKeysExhausted: false,
+        exhaustedAt: null,
+        exhaustedUsed: null,
+        deltaPct: null,
+        status: 'neutral',
+      });
+    });
+
+    it('handles empty partial payload safely and surfaces 403 errors for non-admin users', async () => {
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse({}))
+        .mockResolvedValueOnce(jsonResponse({ error: 'Administrator privileges required.' }, 403));
+
+      const emptyReport = await api.getQuotaCalibration({ granularity: 'hour' });
+      expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/admin/quota-calibration?granularity=hour');
+      expect(emptyReport).toMatchObject({
+        granularity: 'hour',
+        range: '24h',
+        tolerancePct: 10,
+        summary: {
+          totalBuckets: 0,
+          evaluatedBuckets: 0,
+          greenCount: 0,
+          redCount: 0,
+          neutralCount: 0,
+          accuracyPct: null,
+          meanAbsErrorPct: null,
+        },
+        providers: [],
+      });
+
+      await expect(api.getQuotaCalibration()).rejects.toMatchObject({
+        name: 'ApiError',
+        status: 403,
+        message: 'Administrator privileges required.',
+      });
+    });
+  });
 });
