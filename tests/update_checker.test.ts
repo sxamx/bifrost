@@ -10,10 +10,14 @@ import { createApp } from '../core/src/app.js';
 import { openDatabase } from '../core/src/db.js';
 import { closeHttpServer } from './helpers/test-app.js';
 import {
+  DEFAULT_GHCR_REPOSITORY,
+  GHCR_REGISTRY_ORIGIN,
   GITHUB_COMMITS_MAIN_URL,
   SystemUpdateError,
+  UPDATE_CHECK_BUILDING_TTL_SEC,
   UPDATE_CHECK_TTL_SEC,
   UPDATE_PHASE_STALE_TTL_MS,
+  checkGhcrImageAvailability,
   checkSystemUpdate,
   getCurrentUpdatePhase,
   isCommitUpToDate,
@@ -402,6 +406,15 @@ describe('HU-41: System Update Checker & /api/system/update-status', () => {
         const url = String(input);
         if (url === GITHUB_COMMITS_MAIN_URL) {
           return makeGitHubCommitResponse('ffffffffffffffffffffffffffffffffffffffff');
+        }
+        if (url.startsWith(`${GHCR_REGISTRY_ORIGIN}/token`)) {
+          return new Response(JSON.stringify({ token: 'ghcr-anon-token' }), { status: 200 });
+        }
+        if (url.startsWith(`${GHCR_REGISTRY_ORIGIN}/v2/`)) {
+          return new Response(null, {
+            status: 200,
+            headers: { 'docker-content-digest': 'sha256:ffffffff' },
+          });
         }
         const auth = new Headers(init?.headers).get('Authorization');
         watchtowerCalls.push({ url, auth });
@@ -1011,6 +1024,15 @@ describe('HU-41: System Update Checker & /api/system/update-status', () => {
         if (url === GITHUB_COMMITS_MAIN_URL) {
           return makeGitHubCommitResponse('2222222222222222222222222222222222222222');
         }
+        if (url.startsWith(`${GHCR_REGISTRY_ORIGIN}/token`)) {
+          return new Response(JSON.stringify({ token: 'ghcr-anon-token' }), { status: 200 });
+        }
+        if (url.startsWith(`${GHCR_REGISTRY_ORIGIN}/v2/`)) {
+          return new Response(null, {
+            status: 200,
+            headers: { 'docker-content-digest': 'sha256:22222222' },
+          });
+        }
         watchtowerAttempt += 1;
         if (watchtowerAttempt === 1) {
           return new Promise<Response>((resolve, reject) => {
@@ -1125,8 +1147,18 @@ describe('HU-41: System Update Checker & /api/system/update-status', () => {
       db,
       masterKey,
       fetchImpl: async (input) => {
-        if (String(input) === GITHUB_COMMITS_MAIN_URL) {
+        const url = String(input);
+        if (url === GITHUB_COMMITS_MAIN_URL) {
           return makeGitHubCommitResponse('2222222222222222222222222222222222222222');
+        }
+        if (url.startsWith(`${GHCR_REGISTRY_ORIGIN}/token`)) {
+          return new Response(JSON.stringify({ token: 'ghcr-anon-token' }), { status: 200 });
+        }
+        if (url.startsWith(`${GHCR_REGISTRY_ORIGIN}/v2/`)) {
+          return new Response(null, {
+            status: 200,
+            headers: { 'docker-content-digest': 'sha256:22222222' },
+          });
         }
         wtCalls += 1;
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
@@ -1188,6 +1220,306 @@ describe('HU-41: System Update Checker & /api/system/update-status', () => {
     } finally {
       db.close();
     }
+  });
+
+  describe('Docker GHCR image availability verification (Issue #121)', () => {
+    const CURRENT_SHA = '6e980e7ceaee135de3ab9cb59b4ea61e7d831db1';
+    const LATEST_SHA = '74439f444755f628a0a54f3b244d3480ce6c3240';
+    const OLD_SHA = '92d14b0111111111111111111111111111111111';
+
+    it('never queries GHCR in native mode and offers updates immediately from GitHub', async () => {
+      const db = openDatabase(':memory:');
+      try {
+        const urlsCalled: string[] = [];
+        const status = await checkSystemUpdate({
+          db,
+          currentCommit: CURRENT_SHA,
+          runtimeMode: 'native',
+          nowMs: 1_700_000_000_000,
+          fetchImpl: async (input) => {
+            const url = String(input);
+            urlsCalled.push(url);
+            if (url === GITHUB_COMMITS_MAIN_URL) {
+              return makeGitHubCommitResponse(LATEST_SHA, 'feat: new native commit');
+            }
+            throw new Error(`Unexpected external call in native mode: ${url}`);
+          },
+        });
+
+        assert.deepEqual(urlsCalled, [GITHUB_COMMITS_MAIN_URL]);
+        assert.equal(status.runtimeMode, 'native');
+        assert.equal(status.updateAvailable, true);
+        assert.equal(status.dockerImageReady, null);
+        assert.equal(status.dockerImageBuilding, false);
+      } finally {
+        db.close();
+      }
+    });
+
+    it('defers updateAvailable in docker mode while latestCommit tag is 404 and :latest matches currentCommit, uses 60s TTL, and returns 409 on Watchtower trigger', async () => {
+      const db = openDatabase(':memory:');
+      try {
+        let githubCalls = 0;
+        let ghcrPublished = false;
+        let watchtowerCalled = false;
+        const baseMs = 1_700_000_000_000;
+
+        const mockFetch = async (input: string | URL | Request, init?: RequestInit) => {
+          const url = String(input);
+          if (url === GITHUB_COMMITS_MAIN_URL) {
+            githubCalls += 1;
+            return makeGitHubCommitResponse(LATEST_SHA, 'feat: pending docker image');
+          }
+          if (url.startsWith(`${GHCR_REGISTRY_ORIGIN}/token`)) {
+            assert.ok(url.includes(encodeURIComponent(`repository:${DEFAULT_GHCR_REPOSITORY}:pull`)));
+            return new Response(JSON.stringify({ token: 'anon-ghcr-jwt' }), { status: 200 });
+          }
+          if (url === `${GHCR_REGISTRY_ORIGIN}/v2/${DEFAULT_GHCR_REPOSITORY}/manifests/${LATEST_SHA}`) {
+            assert.equal(init?.method, 'HEAD');
+            return ghcrPublished
+              ? new Response(null, { status: 200, headers: { 'docker-content-digest': 'sha256:new7443' } })
+              : new Response(null, { status: 404 });
+          }
+          if (url === `${GHCR_REGISTRY_ORIGIN}/v2/${DEFAULT_GHCR_REPOSITORY}/manifests/latest`) {
+            return new Response(null, {
+              status: 200,
+              headers: { 'docker-content-digest': ghcrPublished ? 'sha256:new7443' : 'sha256:cur6e98' },
+            });
+          }
+          if (url === `${GHCR_REGISTRY_ORIGIN}/v2/${DEFAULT_GHCR_REPOSITORY}/manifests/${CURRENT_SHA}`) {
+            return new Response(null, {
+              status: 200,
+              headers: { 'docker-content-digest': 'sha256:cur6e98' },
+            });
+          }
+          if (url.includes('/v1/update')) {
+            watchtowerCalled = true;
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          }
+          throw new Error(`Unexpected URL: ${url}`);
+        };
+
+        // 1. While GHCR is still building -> updateAvailable=false, dockerImageReady=false, dockerImageBuilding=true
+        const buildingStatus = await checkSystemUpdate({
+          db,
+          currentCommit: CURRENT_SHA,
+          runtimeMode: 'docker',
+          watchtowerUrl: 'http://watchtower:8080',
+          nowMs: baseMs,
+          fetchImpl: mockFetch,
+        });
+        assert.equal(githubCalls, 1);
+        assert.equal(buildingStatus.latestCommit, LATEST_SHA);
+        assert.equal(buildingStatus.updateAvailable, false);
+        assert.equal(buildingStatus.dockerImageReady, false);
+        assert.equal(buildingStatus.dockerImageBuilding, true);
+
+        // 2. Within 60s short TTL -> cache hit, still building
+        const cachedBuilding = await checkSystemUpdate({
+          db,
+          currentCommit: CURRENT_SHA,
+          runtimeMode: 'docker',
+          watchtowerUrl: 'http://watchtower:8080',
+          nowMs: baseMs + (UPDATE_CHECK_BUILDING_TTL_SEC - 10) * 1000,
+          fetchImpl: mockFetch,
+        });
+        assert.equal(githubCalls, 1);
+        assert.equal(cachedBuilding.updateAvailable, false);
+        assert.equal(cachedBuilding.dockerImageReady, false);
+        assert.equal(cachedBuilding.dockerImageBuilding, true);
+
+        // 3. Triggering Watchtower while GHCR is still building -> rejects cleanly with 409 without poking Watchtower
+        await assert.rejects(
+          () =>
+            triggerSystemUpdate({
+              db,
+              runtimeMode: 'docker',
+              watchtowerUrl: 'http://watchtower:8080',
+              currentCommit: CURRENT_SHA,
+              nowMs: baseMs,
+              fetchImpl: mockFetch,
+            }),
+          (err: unknown) =>
+            err instanceof SystemUpdateError &&
+            err.status === 409 &&
+            /still building on GHCR/i.test(err.message),
+        );
+        assert.equal(watchtowerCalled, false);
+
+        // 4. After 60s short TTL expires and GHCR finishes publishing -> automatically detects updateAvailable=true!
+        ghcrPublished = true;
+        const readyStatus = await checkSystemUpdate({
+          db,
+          currentCommit: CURRENT_SHA,
+          runtimeMode: 'docker',
+          watchtowerUrl: 'http://watchtower:8080',
+          nowMs: baseMs + (UPDATE_CHECK_BUILDING_TTL_SEC + 5) * 1000,
+          fetchImpl: mockFetch,
+        });
+        assert.equal(readyStatus.updateAvailable, true);
+        assert.equal(readyStatus.dockerImageReady, true);
+        assert.equal(readyStatus.dockerImageBuilding, false);
+
+        // 5. Triggering Watchtower once published -> succeeds and invokes Watchtower
+        const triggerRes = await triggerSystemUpdate({
+          db,
+          runtimeMode: 'docker',
+          watchtowerUrl: 'http://watchtower:8080',
+          currentCommit: CURRENT_SHA,
+          nowMs: baseMs + (UPDATE_CHECK_BUILDING_TTL_SEC + 10) * 1000,
+          fetchImpl: mockFetch,
+        });
+        assert.equal(triggerRes.ok, true);
+        assert.equal(triggerRes.restarting, true);
+        await waitForBackgroundUpdateForTests();
+        assert.equal(watchtowerCalled, true);
+      } finally {
+        db.close();
+      }
+    });
+
+    it('allows updateAvailable in docker mode when latestCommit is 404 but an intermediate newer :latest image differs from currentCommit, and invalidates cache after restart to the intermediate commit', async () => {
+      const db = openDatabase(':memory:');
+      try {
+        const mockFetch = async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url === GITHUB_COMMITS_MAIN_URL) {
+            return makeGitHubCommitResponse(LATEST_SHA, 'feat: pr 120 still building');
+          }
+          if (url.startsWith(`${GHCR_REGISTRY_ORIGIN}/token`)) {
+            return new Response(JSON.stringify({ token: 'anon-ghcr-jwt' }), { status: 200 });
+          }
+          if (url.endsWith(`/manifests/${LATEST_SHA}`)) {
+            return new Response(null, { status: 404 });
+          }
+          if (url.endsWith('/manifests/latest')) {
+            return new Response(null, {
+              status: 200,
+              headers: { 'docker-content-digest': 'sha256:pr119digest' },
+            });
+          }
+          if (url.endsWith(`/manifests/${CURRENT_SHA}`)) {
+            return new Response(null, {
+              status: 200,
+              headers: { 'docker-content-digest': 'sha256:pr119digest' },
+            });
+          }
+          if (url.endsWith(`/manifests/${OLD_SHA}`)) {
+            return new Response(null, {
+              status: 200,
+              headers: { 'docker-content-digest': 'sha256:pr117digest' },
+            });
+          }
+          return new Response(null, { status: 404 });
+        };
+
+        // Running OLD_SHA (PR #117) while PR #119 is :latest and PR #120 is 404 -> Watchtower CAN upgrade to PR #119
+        const beforeRestart = await checkSystemUpdate({
+          db,
+          currentCommit: OLD_SHA,
+          runtimeMode: 'docker',
+          nowMs: 1_700_000_000_000,
+          fetchImpl: mockFetch,
+        });
+        assert.equal(beforeRestart.updateAvailable, true);
+        assert.equal(beforeRestart.dockerImageReady, true);
+        assert.equal(beforeRestart.dockerImageBuilding, true);
+
+        // Immediately after container restarts onto CURRENT_SHA (PR #119), cache MUST NOT reuse OLD_SHA's ready=true
+        const afterRestart = await checkSystemUpdate({
+          db,
+          currentCommit: CURRENT_SHA,
+          runtimeMode: 'docker',
+          nowMs: 1_700_000_010_000,
+          fetchImpl: mockFetch,
+        });
+        assert.equal(afterRestart.updateAvailable, false);
+        assert.equal(afterRestart.dockerImageReady, false);
+        assert.equal(afterRestart.dockerImageBuilding, true);
+      } finally {
+        db.close();
+      }
+    });
+
+    it('defers update when <latestCommit> exists on GHCR but :latest tag still points to currentCommit digest', async () => {
+      const result = await checkGhcrImageAvailability({
+        latestCommit: LATEST_SHA,
+        currentCommit: CURRENT_SHA,
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.startsWith(`${GHCR_REGISTRY_ORIGIN}/token`)) {
+            return new Response(JSON.stringify({ token: 'anon-ghcr-jwt' }), { status: 200 });
+          }
+          if (url.endsWith(`/manifests/${LATEST_SHA}`)) {
+            return new Response(null, { status: 200, headers: { 'docker-content-digest': 'sha256:new' } });
+          }
+          if (url.endsWith('/manifests/latest') || url.endsWith(`/manifests/${CURRENT_SHA}`)) {
+            return new Response(null, { status: 200, headers: { 'docker-content-digest': 'sha256:old' } });
+          }
+          return new Response(null, { status: 404 });
+        },
+      });
+      assert.deepEqual(result, { ready: false, building: true });
+    });
+
+    it('fails open in docker mode when GHCR is unreachable or returns 5xx, skips GHCR when up-to-date, and rejects invalid repository names', async () => {
+      const db = openDatabase(':memory:');
+      try {
+        // 1. GHCR 503 -> fail-open (updateAvailable stays true)
+        const failOpen = await checkSystemUpdate({
+          db,
+          currentCommit: CURRENT_SHA,
+          runtimeMode: 'docker',
+          nowMs: 1_700_000_000_000,
+          fetchImpl: async (input) => {
+            const url = String(input);
+            if (url === GITHUB_COMMITS_MAIN_URL) {
+              return makeGitHubCommitResponse(LATEST_SHA);
+            }
+            return new Response('service unavailable', { status: 503 });
+          },
+        });
+        assert.equal(failOpen.updateAvailable, true);
+        assert.equal(failOpen.dockerImageReady, null);
+        assert.equal(failOpen.dockerImageBuilding, false);
+
+        // 2. Already up-to-date in docker mode -> zero GHCR calls
+        let ghcrCalled = false;
+        const upToDate = await checkSystemUpdate({
+          db,
+          currentCommit: LATEST_SHA,
+          runtimeMode: 'docker',
+          forceRefresh: true,
+          nowMs: 1_700_000_000_000,
+          fetchImpl: async (input) => {
+            const url = String(input);
+            if (url === GITHUB_COMMITS_MAIN_URL) {
+              return makeGitHubCommitResponse(LATEST_SHA);
+            }
+            ghcrCalled = true;
+            return new Response(null, { status: 500 });
+          },
+        });
+        assert.equal(upToDate.updateAvailable, false);
+        assert.equal(ghcrCalled, false);
+
+        // 3. Invalid ghcrRepository rejected without network calls
+        let invalidRepoFetched = false;
+        const invalidRes = await checkGhcrImageAvailability({
+          latestCommit: LATEST_SHA,
+          currentCommit: CURRENT_SHA,
+          repository: '../evil/repo?x=1',
+          fetchImpl: async () => {
+            invalidRepoFetched = true;
+            return new Response(null, { status: 200 });
+          },
+        });
+        assert.deepEqual(invalidRes, { ready: null, building: false });
+        assert.equal(invalidRepoFetched, false);
+      } finally {
+        db.close();
+      }
+    });
   });
 });
 

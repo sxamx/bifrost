@@ -895,5 +895,7 @@ export interface SystemUpdateStatus {
   checkedAt: number;
   updatePhase?: SystemUpdatePhase;
   updatePhaseMessage?: string | null;
+  dockerImageReady?: boolean | null;
+  dockerImageBuilding?: boolean;
   error?: string | null;
 }

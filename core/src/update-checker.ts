@@ -11,8 +11,20 @@ const execFileAsync = promisify(execFile);
 
 export const UPDATE_CHECK_CACHE_KEY = 'system_update_status';
 export const UPDATE_CHECK_TTL_SEC = 900; // 15 minutes
+export const UPDATE_CHECK_BUILDING_TTL_SEC = 60; // 1 minute while a Docker image is still building on GHCR
 export const UPDATE_PHASE_STALE_TTL_MS = 180_000; // 180 seconds safety TTL against zombie phases
 export const GITHUB_COMMITS_MAIN_URL = 'https://api.github.com/repos/sxamx/bifrost/commits/main';
+export const GHCR_REGISTRY_ORIGIN = 'https://ghcr.io';
+export const DEFAULT_GHCR_REPOSITORY = 'sxamx/bifrost';
+
+const GHCR_MANIFEST_ACCEPT = [
+  'application/vnd.oci.image.index.v1+json',
+  'application/vnd.docker.distribution.manifest.list.v2+json',
+  'application/vnd.docker.distribution.manifest.v2+json',
+  'application/vnd.oci.image.manifest.v1+json',
+].join(', ');
+const FULL_SHA_RE = /^[a-f0-9]{40}$/i;
+const GHCR_REPO_RE = /^[a-z0-9][a-z0-9._-]{0,63}\/[a-z0-9][a-z0-9._-]{0,63}$/;
 
 export type SystemUpdatePhase = 'idle' | 'pulling' | 'building' | 'restarting' | 'error';
 
@@ -83,6 +95,10 @@ export interface SystemUpdateStatus {
   checkedAt: number;
   updatePhase: SystemUpdatePhase;
   updatePhaseMessage: string | null;
+  /** Docker mode only: true if a newer GHCR image is published, false if still building, null in native mode or inconclusive */
+  dockerImageReady?: boolean | null;
+  /** Docker mode only: true when a newer commit exists on main whose GHCR image tag is not published yet */
+  dockerImageBuilding?: boolean;
   error?: string | null;
 }
 
@@ -97,6 +113,134 @@ export interface CheckSystemUpdateOptions {
   runtimeMode?: 'docker' | 'native';
   repoDir?: string;
   watchtowerUrl?: string;
+  ghcrRepository?: string;
+}
+
+export interface GhcrImageAvailabilityResult {
+  ready: boolean | null;
+  building: boolean;
+}
+
+function normalizeGhcrRepository(raw?: string): string | null {
+  const candidate = (raw ?? DEFAULT_GHCR_REPOSITORY).trim().toLowerCase();
+  if (!candidate || candidate.includes('..') || !GHCR_REPO_RE.test(candidate)) {
+    return null;
+  }
+  return candidate;
+}
+
+type GhcrHeadResult =
+  | { status: 'found'; digest: string | null }
+  | { status: 'missing' }
+  | { status: 'error' };
+
+export async function checkGhcrImageAvailability(options: {
+  fetchImpl: FetchLike;
+  latestCommit: string;
+  currentCommit: string | null;
+  repository?: string;
+}): Promise<GhcrImageAvailabilityResult> {
+  const repo = normalizeGhcrRepository(options.repository);
+  const latestSha = options.latestCommit.trim().toLowerCase();
+  if (!repo || !FULL_SHA_RE.test(latestSha)) {
+    return { ready: null, building: false };
+  }
+
+  const currentSha =
+    options.currentCommit && FULL_SHA_RE.test(options.currentCommit.trim())
+      ? options.currentCommit.trim().toLowerCase()
+      : null;
+
+  try {
+    const tokenUrl = `${GHCR_REGISTRY_ORIGIN}/token?scope=${encodeURIComponent(`repository:${repo}:pull`)}`;
+    const tokenRes = await options.fetchImpl(tokenUrl, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'Bifrost-Update-Checker',
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+
+    if (!tokenRes.ok) {
+      return { ready: null, building: false };
+    }
+
+    const tokenPayload = (await tokenRes.json()) as { token?: unknown };
+    const token =
+      typeof tokenPayload.token === 'string' ? tokenPayload.token.trim() : '';
+    if (!token || /[\r\n]/.test(token)) {
+      return { ready: null, building: false };
+    }
+
+    const headManifest = async (tag: string): Promise<GhcrHeadResult> => {
+      try {
+        const res = await options.fetchImpl(
+          `${GHCR_REGISTRY_ORIGIN}/v2/${repo}/manifests/${encodeURIComponent(tag)}`,
+          {
+            method: 'HEAD',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              Accept: GHCR_MANIFEST_ACCEPT,
+              'User-Agent': 'Bifrost-Update-Checker',
+            },
+            signal: AbortSignal.timeout(5000),
+          },
+        );
+        if (res.status === 200) {
+          const digest = res.headers.get('docker-content-digest')?.trim() || null;
+          return { status: 'found', digest };
+        }
+        if (res.status === 404) {
+          return { status: 'missing' };
+        }
+        return { status: 'error' };
+      } catch {
+        return { status: 'error' };
+      }
+    };
+
+    const [latestCommitHead, latestTagHead, currentCommitHead] = await Promise.all([
+      headManifest(latestSha),
+      headManifest('latest'),
+      currentSha ? headManifest(currentSha) : Promise.resolve<GhcrHeadResult | null>(null),
+    ]);
+
+    if (latestCommitHead.status === 'found') {
+      // Guard against the brief moment where <sha> tag is pushed before :latest flips
+      if (
+        latestTagHead.status === 'found' &&
+        currentCommitHead?.status === 'found' &&
+        latestTagHead.digest &&
+        currentCommitHead.digest &&
+        latestCommitHead.digest &&
+        latestTagHead.digest === currentCommitHead.digest &&
+        latestCommitHead.digest !== latestTagHead.digest
+      ) {
+        return { ready: false, building: true };
+      }
+      return { ready: true, building: false };
+    }
+
+    if (latestCommitHead.status === 'missing') {
+      // If an intermediate newer :latest image is already published and differs from currentCommit,
+      // Watchtower can upgrade cleanly right now even while latestCommit is still building.
+      if (
+        latestTagHead.status === 'found' &&
+        currentCommitHead?.status === 'found' &&
+        latestTagHead.digest &&
+        currentCommitHead.digest &&
+        latestTagHead.digest !== currentCommitHead.digest
+      ) {
+        return { ready: true, building: true };
+      }
+      return { ready: false, building: true };
+    }
+
+    return { ready: null, building: false };
+  } catch {
+    return { ready: null, building: false };
+  }
 }
 
 export function defaultRepoDir(): string {
@@ -205,21 +349,45 @@ export async function checkSystemUpdate(
   if (!forceRefresh) {
     try {
       const cached = readExternalCache<SystemUpdateStatus>(db, UPDATE_CHECK_CACHE_KEY);
-      if (cached && nowSec - cached.fetchedAt < UPDATE_CHECK_TTL_SEC && cached.data) {
-        const livePhase = getCurrentUpdatePhase(nowMs);
-        return {
-          ...cached.data,
-          currentVersion,
-          currentCommit,
-          runtimeMode,
-          canAutoUpdate,
-          updateAvailable:
+      if (cached && cached.data) {
+        const effectiveTtlSec =
+          runtimeMode === 'docker' && cached.data.dockerImageBuilding
+            ? UPDATE_CHECK_BUILDING_TTL_SEC
+            : UPDATE_CHECK_TTL_SEC;
+        const dockerCacheValid =
+          runtimeMode !== 'docker' ||
+          (cached.data.runtimeMode === 'docker' && cached.data.currentCommit === currentCommit);
+        if (
+          dockerCacheValid &&
+          nowSec >= cached.fetchedAt &&
+          nowSec - cached.fetchedAt < effectiveTtlSec
+        ) {
+          const livePhase = getCurrentUpdatePhase(nowMs);
+          const commitBehind =
             currentCommit && cached.data.latestCommit
               ? !isCommitUpToDate(currentCommit, cached.data.latestCommit)
-              : false,
-          updatePhase: livePhase.phase,
-          updatePhaseMessage: livePhase.message,
-        };
+              : false;
+          const dockerImageReady =
+            runtimeMode === 'docker' && commitBehind
+              ? (cached.data.dockerImageReady ?? null)
+              : null;
+          const dockerImageBuilding =
+            runtimeMode === 'docker' && commitBehind
+              ? Boolean(cached.data.dockerImageBuilding)
+              : false;
+          return {
+            ...cached.data,
+            currentVersion,
+            currentCommit,
+            runtimeMode,
+            canAutoUpdate,
+            updateAvailable: commitBehind && dockerImageReady !== false,
+            dockerImageReady,
+            dockerImageBuilding,
+            updatePhase: livePhase.phase,
+            updatePhaseMessage: livePhase.message,
+          };
+        }
       }
     } catch {
       // Ignore cache read/parse errors and fetch fresh
@@ -251,6 +419,8 @@ export async function checkSystemUpdate(
         checkedAt: nowMs,
         updatePhase: livePhase.phase,
         updatePhaseMessage: livePhase.message,
+        dockerImageReady: null,
+        dockerImageBuilding: false,
         error: `GitHub API returned HTTP ${response.status}`,
       };
     }
@@ -289,10 +459,25 @@ export async function checkSystemUpdate(
     const latestPublishedAt =
       typeof rawDate === 'string' && rawDate.trim().length > 0 ? rawDate.trim() : null;
 
-    const updateAvailable =
+    const commitBehind =
       currentCommit !== null && latestCommit !== null
         ? !isCommitUpToDate(currentCommit, latestCommit)
         : false;
+
+    let dockerImageReady: boolean | null = null;
+    let dockerImageBuilding = false;
+    if (runtimeMode === 'docker' && commitBehind && latestCommit !== null) {
+      const ghcr = await checkGhcrImageAvailability({
+        fetchImpl,
+        latestCommit,
+        currentCommit,
+        repository: options.ghcrRepository,
+      });
+      dockerImageReady = ghcr.ready;
+      dockerImageBuilding = ghcr.building;
+    }
+
+    const updateAvailable = commitBehind && dockerImageReady !== false;
 
     const livePhase = getCurrentUpdatePhase(nowMs);
     const result: SystemUpdateStatus = {
@@ -308,6 +493,8 @@ export async function checkSystemUpdate(
       checkedAt: nowMs,
       updatePhase: livePhase.phase,
       updatePhaseMessage: livePhase.message,
+      dockerImageReady,
+      dockerImageBuilding,
       error: null,
     };
 
@@ -334,6 +521,8 @@ export async function checkSystemUpdate(
       checkedAt: nowMs,
       updatePhase: livePhase.phase,
       updatePhaseMessage: livePhase.message,
+      dockerImageReady: null,
+      dockerImageBuilding: false,
       error: message || 'Failed to check for updates',
     };
   }
@@ -357,6 +546,8 @@ export interface TriggerSystemUpdateOptions {
   watchtowerToken?: string;
   repoDir?: string;
   currentCommit?: string | null;
+  ghcrRepository?: string;
+  nowMs?: number;
   runCommand?: (cmd: string, args: string[], cwd: string) => void | Promise<void>;
   onRestart?: () => void;
 }
@@ -424,10 +615,20 @@ export async function triggerSystemUpdate(
         repoDir,
         watchtowerUrl,
         currentCommit: options.currentCommit,
+        ghcrRepository: options.ghcrRepository,
+        nowMs: options.nowMs,
       });
     } catch (err) {
       updateInFlight = false;
       throw err;
+    }
+    if (mode === 'watchtower' && status.dockerImageBuilding && !status.updateAvailable) {
+      updateInFlight = false;
+      const shortSha = status.latestCommit ? status.latestCommit.slice(0, 7) : 'latest';
+      throw new SystemUpdateError(
+        `The Docker image for commit ${shortSha} is still building on GHCR. Try again in a couple of minutes.`,
+        409,
+      );
     }
     if (status.currentCommit && status.latestCommit && !status.updateAvailable) {
       updateInFlight = false;
