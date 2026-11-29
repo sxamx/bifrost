@@ -53,22 +53,62 @@ function formatLast4(last4: string): string {
   return clean ? `••••${clean}` : '••••••••';
 }
 
+function normalizeTlsFingerprint(raw: string): string {
+  return raw.replace(/[:\s-]/g, '').trim().toUpperCase();
+}
+
+function validateNodeEndpointFormat(rawEndpoint: string): string | null {
+  const clean = rawEndpoint.trim();
+  if (!clean) return 'El endpoint del nodo es obligatorio.';
+  if (/\s/.test(clean)) return 'El endpoint no debe contener espacios.';
+  const withoutScheme = clean.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  if (!withoutScheme || withoutScheme.includes('/')) {
+    return 'Usa el formato host:puerto o https://dominio:puerto (sin rutas adicionales).';
+  }
+  const bracketMatch = /^\[([^\]]+)\](?::(\d+))?$/.exec(withoutScheme);
+  if (bracketMatch) {
+    if (bracketMatch[2]) {
+      const port = Number(bracketMatch[2]);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        return 'El puerto del endpoint debe estar entre 1 y 65535.';
+      }
+    }
+    return null;
+  }
+  const colonIdx = withoutScheme.lastIndexOf(':');
+  if (colonIdx !== -1) {
+    const hostPart = withoutScheme.slice(0, colonIdx);
+    const portPart = withoutScheme.slice(colonIdx + 1);
+    if (!hostPart) return 'Especifica una IP o dominio válido antes del puerto.';
+    const port = Number(portPart);
+    if (!/^\d+$/.test(portPart) || !Number.isInteger(port) || port < 1 || port > 65535) {
+      return 'El puerto del endpoint debe ser un entero entre 1 y 65535.';
+    }
+  }
+  return null;
+}
+
 export const NodesTab: React.FC<NodesTabProps> = ({
   nodes,
   providers,
   loading,
   onNodesChanged,
 }) => {
-  // Add node modal / form state (HU-11 & HU-11b)
+  // Add node modal / form state (HU-11, HU-11b, LOG-17)
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [name, setName] = useState('');
   const [mode, setMode] = useState<NodeMode>('tailscale');
   const [endpoint, setEndpoint] = useState('');
+  const [tlsFingerprint, setTlsFingerprint] = useState('');
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  // One-time install command modal state (HU-11)
+  // One-time install command modal state (HU-11, LOG-17)
   const [createdResult, setCreatedResult] = useState<CreateNodeResult | null>(null);
+  const [createdTlsFingerprint, setCreatedTlsFingerprint] = useState<string | null>(null);
+  const [pinnedFingerprintsByNodeId, setPinnedFingerprintsByNodeId] = useState<
+    Record<string, string>
+  >({});
   const [copiedCommand, setCopiedCommand] = useState(false);
   const [copiedToken, setCopiedToken] = useState(false);
 
@@ -168,8 +208,11 @@ export const NodesTab: React.FC<NodesTabProps> = ({
 
     const cleanName = name.trim();
     const cleanEndpoint = endpoint.trim();
-    if (!cleanName) {
-      setFormError('Ingresa un nombre descriptivo para identificar el nodo (ej. VM Frankfurt #1).');
+    const cleanFingerprint = mode === 'public_ip' ? normalizeTlsFingerprint(tlsFingerprint) : '';
+    if (!cleanName || cleanName.length > 80) {
+      setFormError(
+        'Ingresa un nombre descriptivo de entre 1 y 80 caracteres (ej. VM Frankfurt #1).'
+      );
       return;
     }
     if (!cleanEndpoint) {
@@ -180,6 +223,17 @@ export const NodesTab: React.FC<NodesTabProps> = ({
       );
       return;
     }
+    const endpointValidationErr = validateNodeEndpointFormat(cleanEndpoint);
+    if (endpointValidationErr) {
+      setFormError(endpointValidationErr);
+      return;
+    }
+    if (mode === 'public_ip' && cleanFingerprint.length > 0 && !/^[0-9A-F]{64}$/.test(cleanFingerprint)) {
+      setFormError(
+        'La huella TLS (SHA-256) debe tener exactamente 64 caracteres hexadecimales (puedes pegar con o sin dos puntos «:»).'
+      );
+      return;
+    }
 
     setCreating(true);
     try {
@@ -187,13 +241,26 @@ export const NodesTab: React.FC<NodesTabProps> = ({
         name: cleanName,
         mode,
         endpoint: cleanEndpoint,
+        ...(mode === 'public_ip' && cleanFingerprint ? { tlsFingerprint: cleanFingerprint } : {}),
       });
       setAddModalOpen(false);
       setName('');
       setEndpoint('');
+      setTlsFingerprint('');
       setMode('tailscale');
       setCopiedCommand(false);
       setCopiedToken(false);
+      if (mode === 'public_ip' && cleanFingerprint) {
+        setCreatedTlsFingerprint(cleanFingerprint);
+        if (result.node?.id) {
+          setPinnedFingerprintsByNodeId((prev) => ({
+            ...prev,
+            [result.node.id]: cleanFingerprint,
+          }));
+        }
+      } else {
+        setCreatedTlsFingerprint(null);
+      }
       setCreatedResult(result);
       await onNodesChanged();
     } catch (err) {
@@ -231,8 +298,15 @@ export const NodesTab: React.FC<NodesTabProps> = ({
   const [deleteModalError, setDeleteModalError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!addModalOpen && !createdResult && !nodeToDelete) return;
     setDeleteModalError(null);
+  }, [nodeToDelete]);
+
+  useEffect(() => {
+    if (addModalOpen) setFormError(null);
+  }, [addModalOpen]);
+
+  useEffect(() => {
+    if (!addModalOpen && !createdResult && !nodeToDelete) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (nodeToDelete && !deleting) setNodeToDelete(null);
@@ -498,6 +572,23 @@ export const NodesTab: React.FC<NodesTabProps> = ({
                           {formatDateTime(node.lastRotatedAt, 'Inicial')}
                         </strong>
                       </span>
+                      {node.mode === 'public_ip' ? (() => {
+                        const fp = node.tlsFingerprint ?? pinnedFingerprintsByNodeId[node.id] ?? null;
+                        return (
+                          <span>
+                            Seguridad TLS:{' '}
+                            {fp ? (
+                              <code className="mono" style={{ color: 'var(--ok)' }} title={fp}>
+                                Pinning SHA-256 {fp.slice(0, 12)}…{fp.slice(-8)}
+                              </code>
+                            ) : (
+                              <strong style={{ color: 'var(--fg)' }}>
+                                TLS obligatorio · restringir firewall a la IP de Bifrost
+                              </strong>
+                            )}
+                          </span>
+                        );
+                      })() : null}
                     </div>
                     {testResults[node.id] ? (
                       <span
@@ -637,6 +728,28 @@ export const NodesTab: React.FC<NodesTabProps> = ({
                 />
               </div>
 
+              {mode === 'public_ip' ? (
+                <div className="field">
+                  <label htmlFor="node-tls-fp-input" className="field-label">
+                    Huella TLS SHA-256 (pinning opcional)
+                    <InfoTip text="Huella SHA-256 de 64 caracteres hexadecimales del certificado TLS del nodo para activar pinning estricto en modo IP pública." />
+                  </label>
+                  <input
+                    id="node-tls-fp-input"
+                    type="text"
+                    className="input mono"
+                    placeholder="ej. 64 hex (opcional; se aceptan separadores ':')"
+                    value={tlsFingerprint}
+                    onChange={(e) => setTlsFingerprint(e.target.value)}
+                    disabled={creating}
+                  />
+                  <span className="field-hint">
+                    Opcional al crear si aún no generas el certificado en la VM; si la ingresas, el
+                    Core validará exactamente ese certificado TLS.
+                  </span>
+                </div>
+              ) : null}
+
               <div className="modal-actions">
                 <button
                   type="button"
@@ -683,6 +796,38 @@ export const NodesTab: React.FC<NodesTabProps> = ({
               </span>
             </div>
 
+            {createdResult.publicIpWarning ? (
+              <div className="alert alert-error" role="alert">
+                <div>
+                  <strong style={{ display: 'block', marginBottom: 3 }}>
+                    Aviso de seguridad (modo IP pública)
+                  </strong>
+                  <span>{createdResult.publicIpWarning}</span>
+                </div>
+              </div>
+            ) : null}
+
+            {(() => {
+              const fp = createdResult.node.tlsFingerprint ?? createdTlsFingerprint;
+              return fp ? (
+                <div
+                  style={{
+                    background: 'var(--surface-muted)',
+                    border: '1px solid var(--line)',
+                    borderRadius: 8,
+                    padding: '10px 12px',
+                    fontSize: '0.8rem',
+                    color: 'var(--sub)',
+                  }}
+                >
+                  Huella TLS SHA-256 fijada:{' '}
+                  <code className="mono" style={{ color: 'var(--ok)', wordBreak: 'break-all' }}>
+                    {fp}
+                  </code>
+                </div>
+              ) : null;
+            })()}
+
             <div
               style={{
                 background: 'var(--bg)',
@@ -702,7 +847,8 @@ export const NodesTab: React.FC<NodesTabProps> = ({
                   fontSize: '0.83rem',
                   lineHeight: 1.55,
                   whiteSpace: 'pre-wrap',
-                  wordBreak: 'break-all',
+                  overflowWrap: 'anywhere',
+                  wordBreak: 'normal',
                 }}
               >
                 {createdResult.installCommand}

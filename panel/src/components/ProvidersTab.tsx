@@ -16,6 +16,41 @@ import type {
 import { InfoTip } from './InfoTip';
 import { ProviderLogo } from './ProviderLogo';
 import { ProviderVaultCard } from './ProviderVaultCard';
+import { safeExternalHref } from '../utils/safeExternalHref';
+
+interface SensitiveManifestChange {
+  field: 'baseUrl' | 'auth' | 'sourceId';
+  label: string;
+  before: string;
+  after: string;
+}
+
+interface PendingSensitiveManifestUpdate {
+  providerId?: string;
+  items: Array<{
+    providerId: string;
+    providerName: string;
+    changes: SensitiveManifestChange[];
+  }>;
+}
+
+function canonicalAuthSummary(auth?: ProviderManifest['auth'] | null): string {
+  if (!auth) return '—';
+  const sortedExtra = auth.extraHeaders
+    ? Object.keys(auth.extraHeaders)
+        .sort()
+        .reduce<Record<string, string>>((acc, k) => {
+          acc[k] = auth.extraHeaders![k];
+          return acc;
+        }, {})
+    : undefined;
+  return JSON.stringify({
+    type: auth.type,
+    header: auth.header,
+    prefix: auth.prefix ?? '',
+    ...(sortedExtra && Object.keys(sortedExtra).length > 0 ? { extraHeaders: sortedExtra } : {}),
+  });
+}
 
 type ProvidersSubView = 'installed' | 'marketplace' | 'local-json';
 type MarketplaceCategoryFilter = 'all' | ProviderCategory;
@@ -137,7 +172,7 @@ function validateManifestJson(rawText: string): {
       error: 'Campo "packageType" debe ser "official-json" o "experimental-adapter".',
     };
   }
-  if (typeof obj.baseUrl !== 'string' || !obj.baseUrl.startsWith('http')) {
+  if (typeof obj.baseUrl !== 'string' || !safeExternalHref(obj.baseUrl)) {
     return { error: 'Campo "baseUrl" debe ser una URL HTTP/HTTPS válida.' };
   }
   if (!obj.auth || typeof obj.auth !== 'object') {
@@ -209,20 +244,42 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
   } | null>(null);
   const [deletingBusy, setDeletingBusy] = useState(false);
   const [deleteModalError, setDeleteModalError] = useState<string | null>(null);
+  const [pendingSensitiveUpdate, setPendingSensitiveUpdate] =
+    useState<PendingSensitiveManifestUpdate | null>(null);
+  const [sensitiveUpdateModalError, setSensitiveUpdateModalError] = useState<string | null>(null);
   const catalogReqIdRef = useRef(0);
 
   useEffect(() => {
-    if (!providerToDelete && !keyToDelete) return;
     setDeleteModalError(null);
+  }, [providerToDelete, keyToDelete]);
+
+  useEffect(() => {
+    setSensitiveUpdateModalError(null);
+  }, [pendingSensitiveUpdate]);
+
+  useEffect(() => {
+    if (!providerToDelete && !keyToDelete && !pendingSensitiveUpdate) return;
+    const isBusy = deletingBusy || updatingAllProviders || Boolean(updatingProviderId);
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !deletingBusy) {
-        setProviderToDelete(null);
-        setKeyToDelete(null);
+      if (e.key === 'Escape' && !isBusy) {
+        if (pendingSensitiveUpdate) {
+          setPendingSensitiveUpdate(null);
+        } else {
+          setProviderToDelete(null);
+          setKeyToDelete(null);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [providerToDelete, keyToDelete, deletingBusy]);
+  }, [
+    providerToDelete,
+    keyToDelete,
+    pendingSensitiveUpdate,
+    deletingBusy,
+    updatingAllProviders,
+    updatingProviderId,
+  ]);
 
   useEffect(() => {
     if (initialSubView) {
@@ -300,8 +357,13 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
     setGlobalError(null);
     const cleanName = newSourceName.trim();
     const cleanUrl = newSourceUrl.trim();
-    if (!cleanName || !cleanUrl.startsWith('https://')) {
-      setGlobalError('Ingresa un nombre y una URL HTTPS válida para el repositorio.');
+    const validatedUrl = safeExternalHref(cleanUrl);
+    if (!cleanName || cleanName.length > 80) {
+      setGlobalError('Ingresa un nombre válido de entre 1 y 80 caracteres para el repositorio.');
+      return;
+    }
+    if (!validatedUrl || !validatedUrl.startsWith('https://')) {
+      setGlobalError('Ingresa una URL HTTPS válida para el repositorio del catálogo.');
       return;
     }
     setAddingSource(true);
@@ -336,18 +398,141 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
     }
   }
 
-  async function handleUpdateInstalledProviders(providerId?: string) {
+  function collectSensitiveManifestChanges(
+    providerId?: string
+  ): PendingSensitiveManifestUpdate['items'] {
+    const targets = providerId
+      ? providers.filter((p) => p.id === providerId)
+      : providers.filter((p) =>
+          catalog.manifests.some((m) => m.id === p.id && Boolean(m.updateAvailable))
+        );
+
+    const affected: PendingSensitiveManifestUpdate['items'] = [];
+    for (const installed of targets) {
+      const nextManifest = catalog.manifests.find((m) => m.id === installed.id);
+      if (!nextManifest) continue;
+
+      const changes: SensitiveManifestChange[] = [];
+      const currentBaseUrl = (installed.baseUrl ?? installed.manifest?.baseUrl ?? '').trim();
+      const nextBaseUrl = (nextManifest.baseUrl ?? '').trim();
+      if (currentBaseUrl && nextBaseUrl && currentBaseUrl !== nextBaseUrl) {
+        changes.push({
+          field: 'baseUrl',
+          label: 'Endpoint base (baseUrl)',
+          before: currentBaseUrl,
+          after: nextBaseUrl,
+        });
+      }
+
+      if (installed.manifest?.auth && nextManifest.auth) {
+        const beforeAuth = canonicalAuthSummary(installed.manifest.auth);
+        const afterAuth = canonicalAuthSummary(nextManifest.auth);
+        if (beforeAuth !== afterAuth) {
+          changes.push({
+            field: 'auth',
+            label: 'Autenticación (auth)',
+            before: beforeAuth,
+            after: afterAuth,
+          });
+        }
+      }
+
+      const currentSource = (installed.sourceId ?? '').trim();
+      const nextSource = (nextManifest.sourceId ?? '').trim();
+      if ((currentSource || nextSource) && currentSource !== nextSource) {
+        changes.push({
+          field: 'sourceId',
+          label: 'Origen de catálogo (sourceId)',
+          before: currentSource || '(local / sin origen)',
+          after: nextSource || '(local / sin origen)',
+        });
+      }
+
+      if (changes.length > 0) {
+        affected.push({
+          providerId: installed.id,
+          providerName: installed.name,
+          changes,
+        });
+      }
+    }
+    return affected;
+  }
+
+  function buildSensitiveItemsFromServerChanges(
+    rawChanges: unknown,
+    fallbackProviderId?: string
+  ): PendingSensitiveManifestUpdate['items'] {
+    const fieldLabels: Record<string, { field: SensitiveManifestChange['field']; label: string }> = {
+      baseUrl: { field: 'baseUrl', label: 'Endpoint base (baseUrl)' },
+      auth: { field: 'auth', label: 'Autenticación (auth)' },
+      sourceId: { field: 'sourceId', label: 'Origen de catálogo (sourceId)' },
+    };
+    const formatVal = (val: unknown, isSource: boolean): string => {
+      if (val === null || val === undefined || val === '') {
+        return isSource ? '(local / sin origen)' : '(vacío)';
+      }
+      if (typeof val === 'string') return val;
+      try {
+        return JSON.stringify(val);
+      } catch {
+        return String(val);
+      }
+    };
+
+    const grouped = new Map<string, PendingSensitiveManifestUpdate['items'][number]>();
+    if (Array.isArray(rawChanges)) {
+      for (const entry of rawChanges) {
+        if (!entry || typeof entry !== 'object') continue;
+        const rec = entry as Record<string, unknown>;
+        const pid =
+          typeof rec.providerId === 'string' && rec.providerId.trim().length > 0
+            ? rec.providerId.trim()
+            : fallbackProviderId || 'proveedor';
+        const rawField = typeof rec.field === 'string' ? rec.field : 'baseUrl';
+        const mapped = fieldLabels[rawField] ?? {
+          field: 'baseUrl' as const,
+          label: rawField,
+        };
+        const isSource = mapped.field === 'sourceId';
+        const before = formatVal(rec.previous ?? rec.before, isSource);
+        const after = formatVal(rec.next ?? rec.after, isSource);
+        const existing = grouped.get(pid);
+        const change: SensitiveManifestChange = {
+          field: mapped.field,
+          label: mapped.label,
+          before,
+          after,
+        };
+        if (existing) {
+          existing.changes.push(change);
+        } else {
+          const prov = providers.find((p) => p.id === pid);
+          grouped.set(pid, {
+            providerId: pid,
+            providerName: prov?.name ?? pid,
+            changes: [change],
+          });
+        }
+      }
+    }
+    return Array.from(grouped.values());
+  }
+
+  async function executeUpdateInstalledProviders(providerId?: string, fromModal = false) {
     setGlobalError(null);
     setGlobalBanner(null);
+    setSensitiveUpdateModalError(null);
     if (providerId) {
       setUpdatingProviderId(providerId);
     } else {
       setUpdatingAllProviders(true);
     }
     try {
-      const res = await api.updateInstalledMarketplaceProviders(providerId);
+      const res = await api.updateInstalledMarketplaceProviders(providerId, fromModal);
       const updatedCount = res.updated.length;
       const skippedCount = res.skipped.length;
+      setPendingSensitiveUpdate(null);
       setGlobalBanner(
         updatedCount > 0
           ? `Actualización en sitio completada: ${updatedCount} ${
@@ -357,15 +542,62 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
       );
       await Promise.all([onProvidersChanged(), loadCatalog(false)]);
     } catch (err) {
-      setGlobalError(
+      if (
+        !fromModal &&
+        err instanceof ApiError &&
+        err.status === 409 &&
+        err.data.code === 'MANIFEST_SENSITIVE_CHANGE'
+      ) {
+        const serverItems = buildSensitiveItemsFromServerChanges(err.data.changes, providerId);
+        const fallbackItems =
+          serverItems.length > 0 ? serverItems : collectSensitiveManifestChanges(providerId);
+        if (fallbackItems.length > 0) {
+          setPendingSensitiveUpdate({ providerId, items: fallbackItems });
+          return;
+        }
+        const targetProv = providerId ? providers.find((p) => p.id === providerId) : null;
+        setPendingSensitiveUpdate({
+          providerId,
+          items: [
+            {
+              providerId: providerId || 'marketplace',
+              providerName: targetProv?.name ?? 'Proveedores instalados',
+              changes: [
+                {
+                  field: 'baseUrl',
+                  label: 'Cambio sensible detectado por el servidor',
+                  before: 'Configuración actual',
+                  after: err.message,
+                },
+              ],
+            },
+          ],
+        });
+        return;
+      }
+
+      const msg =
         err instanceof ApiError
           ? err.message
-          : 'No se pudo actualizar la ficha del proveedor.'
-      );
+          : 'No se pudo actualizar la ficha del proveedor.';
+      if (fromModal) {
+        setSensitiveUpdateModalError(msg);
+      } else {
+        setGlobalError(msg);
+      }
     } finally {
       setUpdatingProviderId(null);
       setUpdatingAllProviders(false);
     }
+  }
+
+  function handleUpdateInstalledProviders(providerId?: string) {
+    const sensitiveItems = collectSensitiveManifestChanges(providerId);
+    if (sensitiveItems.length > 0) {
+      setPendingSensitiveUpdate({ providerId, items: sensitiveItems });
+      return;
+    }
+    void executeUpdateInstalledProviders(providerId, false);
   }
 
   const loadSupplementaryProviderData = useCallback(async (list: ProviderSummary[]) => {
@@ -434,11 +666,19 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
   async function handleInstallFromCatalog(manifest: ProviderManifest) {
     setGlobalError(null);
     setGlobalBanner(null);
+
+    const customAdapterUrl = (adapterUrlsById[manifest.id] ?? '').trim();
+    if (customAdapterUrl && !safeExternalHref(customAdapterUrl)) {
+      setGlobalError(
+        `La URL del contenedor adaptador para «${manifest.name}» debe comenzar por http:// o https://.`
+      );
+      return;
+    }
+
     setInstallingId(manifest.id);
 
     try {
-      const customAdapterUrl = adapterUrlsById[manifest.id];
-      await api.installFromMarketplace(manifest, customAdapterUrl);
+      await api.installFromMarketplace(manifest, customAdapterUrl || undefined);
       await refreshEverything();
       setGlobalBanner(
         `Proveedor «${manifest.name}» instalado. Ahora registra tu primera clave cifrada.`
@@ -484,9 +724,15 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
       return;
     }
 
+    const cleanLocalAdapterUrl = localAdapterUrl.trim();
+    if (cleanLocalAdapterUrl && !safeExternalHref(cleanLocalAdapterUrl)) {
+      setLocalError('La URL local del adaptador debe ser una dirección http:// o https:// válida.');
+      return;
+    }
+
     setUploadingLocal(true);
     try {
-      await api.installLocalManifest(validation.manifest, localAdapterUrl);
+      await api.installLocalManifest(validation.manifest, cleanLocalAdapterUrl || undefined);
       await refreshEverything();
       setJsonText('');
       setLocalAdapterUrl('');
@@ -549,7 +795,7 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
         <div>
           <h1 className="page-title">Proveedores y Marketplace</h1>
           <p className="page-subtitle">
-            Instala integraciones bajo demanda desde <code className="mono">bifrost-providers</code>{' '}
+            Instala integraciones bajo demanda desde <code className="mono">mazzapata/providers</code>{' '}
             o mediante fichas locales, registra múltiples cuentas cifradas y sincroniza sus modelos.
           </p>
         </div>
@@ -624,7 +870,7 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
               <h2 className="card-title">Bifrost arranca sin proveedores preinstalados</h2>
               <p className="field-hint" style={{ maxWidth: 500 }}>
                 Elige únicamente los proveedores que utilizas desde el catálogo{' '}
-                <code className="mono">bifrost-providers</code> o importa una ficha JSON local.
+                <code className="mono">mazzapata/providers</code> o importa una ficha JSON local.
               </p>
               <div style={{ display: 'flex', gap: 12, marginTop: 8, flexWrap: 'wrap' }}>
                 <button
@@ -751,7 +997,7 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
                 </div>
                 <p style={{ fontSize: '0.88rem' }}>
                   {catalog.notice ||
-                    'No fue posible consultar el repositorio remoto bifrost-providers.'}{' '}
+                    'No fue posible consultar el repositorio remoto mazzapata/providers.'}{' '}
                   El panel sigue operativo: puedes reintentar la conexión o instalar cualquier
                   proveedor directamente desde una ficha JSON local.
                 </p>
@@ -1007,7 +1253,7 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
                 </div>
 
                 <span className="field-hint" style={{ fontSize: '0.78rem' }}>
-                  Solo paquetes aprobados en <code className="mono">bifrost-providers</code> ·
+                  Solo paquetes aprobados en <code className="mono">mazzapata/providers</code> ·
                   Instalación manual bajo demanda
                 </span>
               </div>
@@ -1166,17 +1412,22 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
                                 <span className="meta-tag">
                                   {formatTrainingLabel(manifest.privacy.training)}
                                 </span>
-                                {manifest.privacy.policyUrl ? (
-                                  <a
-                                    href={manifest.privacy.policyUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="meta-tag accent"
-                                    style={{ textDecoration: 'none' }}
-                                  >
-                                    Política ↗
-                                  </a>
-                                ) : null}
+                                {(() => {
+                                  const safePolicyHref = safeExternalHref(
+                                    manifest.privacy.policyUrl
+                                  );
+                                  return safePolicyHref ? (
+                                    <a
+                                      href={safePolicyHref}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="meta-tag accent"
+                                      style={{ textDecoration: 'none' }}
+                                    >
+                                      Política ↗
+                                    </a>
+                                  ) : null;
+                                })()}
                               </>
                             );
                           })() : null}
@@ -1389,6 +1640,119 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
             </div>
           </form>
         </section>
+      ) : null}
+
+      {pendingSensitiveUpdate ? (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="sensitive-manifest-update-title"
+          onClick={() => {
+            if (!updatingAllProviders && !updatingProviderId) {
+              setPendingSensitiveUpdate(null);
+            }
+          }}
+        >
+          <div className="modal-card" style={{ maxWidth: 620 }} onClick={(e) => e.stopPropagation()}>
+            <h2
+              id="sensitive-manifest-update-title"
+              className="card-title"
+              style={{ color: 'var(--warn)' }}
+            >
+              Confirmar cambios sensibles en la ficha del proveedor
+            </h2>
+            <div className="alert alert-warning" role="alert">
+              <span>
+                Esta actualización modifica campos sensibles de enrutamiento o autenticación (
+                <code className="mono">baseUrl</code>, <code className="mono">auth</code> o{' '}
+                <code className="mono">sourceId</code>). Revisa el detalle antes de aplicar el
+                cambio porque tus API keys se enviarán al nuevo destino.
+              </span>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {pendingSensitiveUpdate.items.map((item) => (
+                <div
+                  key={item.providerId}
+                  style={{
+                    background: 'var(--surface-muted)',
+                    border: '1px solid var(--line)',
+                    borderRadius: 10,
+                    padding: '12px 14px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <strong>{item.providerName}</strong>
+                    <code className="key-prefix-pill">{item.providerId}</code>
+                  </div>
+                  {item.changes.map((chg) => (
+                    <div
+                      key={`${item.providerId}-${chg.field}`}
+                      style={{ fontSize: '0.82rem', display: 'flex', flexDirection: 'column', gap: 3 }}
+                    >
+                      <span style={{ color: 'var(--sub)', fontWeight: 600 }}>{chg.label}</span>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <code
+                          className="mono"
+                          style={{
+                            fontSize: '0.76rem',
+                            color: 'var(--err)',
+                            wordBreak: 'break-all',
+                          }}
+                        >
+                          − {chg.before}
+                        </code>
+                        <code
+                          className="mono"
+                          style={{
+                            fontSize: '0.76rem',
+                            color: 'var(--ok)',
+                            wordBreak: 'break-all',
+                          }}
+                        >
+                          + {chg.after}
+                        </code>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+
+            {sensitiveUpdateModalError ? (
+              <div className="alert alert-error" role="alert">
+                <span>{sensitiveUpdateModalError}</span>
+              </div>
+            ) : null}
+
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={updatingAllProviders || Boolean(updatingProviderId)}
+                onClick={() => setPendingSensitiveUpdate(null)}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={updatingAllProviders || Boolean(updatingProviderId)}
+                onClick={() =>
+                  void executeUpdateInstalledProviders(pendingSensitiveUpdate.providerId, true)
+                }
+              >
+                {updatingAllProviders || updatingProviderId
+                  ? 'Aplicando actualización…'
+                  : 'Confirmar actualización sensible'}
+              </button>
+            </div>
+          </div>
+        </div>
       ) : null}
 
       {providerToDelete ? (

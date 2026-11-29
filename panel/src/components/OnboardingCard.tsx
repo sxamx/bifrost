@@ -33,7 +33,7 @@ export const OnboardingCard: React.FC<OnboardingCardProps> = ({
           <div className="step-title">Agrega tu primer proveedor desde el marketplace</div>
           <p className="step-desc">
             Instala adaptadores verificados desde el catálogo{' '}
-            <code className="mono">bifrost-providers</code> sin reiniciar el núcleo.
+            <code className="mono">mazzapata/providers</code> sin reiniciar el núcleo.
           </p>
         </div>
 

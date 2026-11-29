@@ -42,23 +42,31 @@ export const InfoTip: React.FC<InfoTipProps> = ({ text, label = 'MÃ¡s informaciÃ
   }, [visible, updatePosition]);
 
   useEffect(() => {
+    if (!visible) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setPinned(false);
+        setHovered(false);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [visible]);
+
+  useEffect(() => {
     if (!pinned) return;
     const onPointerDown = (e: PointerEvent) => {
       if (btnRef.current && btnRef.current.contains(e.target as Node)) return;
       setPinned(false);
       setHovered(false);
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setPinned(false);
-        setHovered(false);
-      }
-    };
     document.addEventListener('pointerdown', onPointerDown, true);
-    document.addEventListener('keydown', onKeyDown);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true);
-      document.removeEventListener('keydown', onKeyDown);
     };
   }, [pinned]);
 

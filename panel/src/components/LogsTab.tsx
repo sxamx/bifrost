@@ -37,11 +37,14 @@ function formatUtcTimestamp(ts: number | string): string {
   return date.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 }
 
+const LOGS_PAGE_SIZE = 50;
+
 export const LogsTab: React.FC = () => {
   const [level, setLevel] = useState('');
   const [category, setCategory] = useState('');
   const [searchInput, setSearchInput] = useState('');
   const [appliedQuery, setAppliedQuery] = useState('');
+  const [offset, setOffset] = useState(0);
 
   const [logs, setLogs] = useState<SystemLogEntry[]>([]);
   const [total, setTotal] = useState(0);
@@ -60,13 +63,29 @@ export const LogsTab: React.FC = () => {
         level: level || undefined,
         category: category || undefined,
         q: appliedQuery || undefined,
-        limit: 100,
+        limit: LOGS_PAGE_SIZE,
+        offset,
       });
       if (reqId !== logsReqIdRef.current) return;
+      if (offset > 0 && res.logs.length === 0) {
+        const clampedOffset =
+          res.total > 0
+            ? Math.max(0, Math.floor((res.total - 1) / LOGS_PAGE_SIZE) * LOGS_PAGE_SIZE)
+            : 0;
+        if (clampedOffset !== offset) {
+          setOffset(clampedOffset);
+          return;
+        }
+      }
       setLogs(res.logs);
       setTotal(res.total);
+      setExpandedMetaId(null);
     } catch (err) {
       if (reqId !== logsReqIdRef.current) return;
+      // UI-05: Clear stale results on query error so previous data never misleads the user
+      setLogs([]);
+      setTotal(0);
+      setExpandedMetaId(null);
       setErrorMessage(
         err instanceof ApiError
           ? err.message
@@ -75,7 +94,7 @@ export const LogsTab: React.FC = () => {
     } finally {
       if (reqId === logsReqIdRef.current) setLoading(false);
     }
-  }, [level, category, appliedQuery]);
+  }, [level, category, appliedQuery, offset]);
 
   useEffect(() => {
     void fetchLogs();
@@ -83,8 +102,16 @@ export const LogsTab: React.FC = () => {
 
   function handleSearchSubmit(e: React.FormEvent) {
     e.preventDefault();
+    setOffset(0);
     setAppliedQuery(searchInput.trim());
   }
+
+  const totalPages = Math.max(1, Math.ceil(total / LOGS_PAGE_SIZE));
+  const currentPage = Math.floor(offset / LOGS_PAGE_SIZE) + 1;
+  const hasPrevPage = offset > 0;
+  const hasNextPage = offset + logs.length < total;
+  const rangeStart = logs.length > 0 ? offset + 1 : 0;
+  const rangeEnd = offset + logs.length;
 
   return (
     <>
@@ -109,7 +136,17 @@ export const LogsTab: React.FC = () => {
 
       {errorMessage ? (
         <div className="alert alert-error" role="alert">
-          <span>{errorMessage}</span>
+          <div style={{ flex: 1 }}>
+            <span>{errorMessage}</span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={loading}
+            onClick={() => void fetchLogs()}
+          >
+            Reintentar
+          </button>
         </div>
       ) : null}
 
@@ -132,7 +169,10 @@ export const LogsTab: React.FC = () => {
               id="log-level-select"
               className="input"
               value={level}
-              onChange={(e) => setLevel(e.target.value)}
+              onChange={(e) => {
+                setOffset(0);
+                setLevel(e.target.value);
+              }}
             >
               {LOG_LEVEL_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -151,7 +191,10 @@ export const LogsTab: React.FC = () => {
               id="log-category-select"
               className="input"
               value={category}
-              onChange={(e) => setCategory(e.target.value)}
+              onChange={(e) => {
+                setOffset(0);
+                setCategory(e.target.value);
+              }}
             >
               {LOG_CATEGORY_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -184,6 +227,7 @@ export const LogsTab: React.FC = () => {
                 type="button"
                 className="btn btn-secondary"
                 onClick={() => {
+                  setOffset(0);
                   setLevel('');
                   setCategory('');
                   setSearchInput('');
@@ -201,12 +245,26 @@ export const LogsTab: React.FC = () => {
       <section className="card" aria-labelledby="logs-audit-heading">
         <div className="card-header">
           <h2 id="logs-audit-heading" className="card-title">
-            Eventos registrados ({total})
+            Eventos registrados ({total.toLocaleString('es-ES')})
           </h2>
+          {logs.length > 0 ? (
+            <span className="field-hint mono" style={{ fontSize: '0.78rem' }}>
+              Mostrando {rangeStart.toLocaleString('es-ES')}–{rangeEnd.toLocaleString('es-ES')} de{' '}
+              {total.toLocaleString('es-ES')} · Pág. {currentPage}/{totalPages}
+            </span>
+          ) : null}
         </div>
 
         {loading && logs.length === 0 ? (
           <p className="field-hint">Cargando eventos del sistema…</p>
+        ) : errorMessage && logs.length === 0 ? (
+          <div className="empty-state">
+            <h3 style={{ fontSize: '1.05rem' }}>Error al cargar registros</h3>
+            <p className="field-hint" style={{ maxWidth: 460 }}>
+              No se pudieron recuperar los eventos solicitados. Verifica tu conexión o pulsa
+              «Reintentar».
+            </p>
+          </div>
         ) : logs.length === 0 ? (
           <div className="empty-state">
             <h3 style={{ fontSize: '1.05rem' }}>Sin registros para los filtros seleccionados</h3>
@@ -255,6 +313,7 @@ export const LogsTab: React.FC = () => {
                             <button
                               type="button"
                               className="btn btn-ghost btn-sm"
+                              aria-expanded={isExpanded}
                               onClick={() =>
                                 setExpandedMetaId(isExpanded ? null : entry.id)
                               }
@@ -276,7 +335,8 @@ export const LogsTab: React.FC = () => {
                                 fontSize: '0.78rem',
                                 color: 'var(--fg)',
                                 whiteSpace: 'pre-wrap',
-                                wordBreak: 'break-all',
+                                overflowWrap: 'anywhere',
+                                wordBreak: 'normal',
                               }}
                             >
                               {JSON.stringify(entry.meta, null, 2)}
@@ -291,6 +351,43 @@ export const LogsTab: React.FC = () => {
             </table>
           </div>
         )}
+
+        {total > LOGS_PAGE_SIZE || offset > 0 ? (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+              marginTop: 14,
+              paddingTop: 12,
+              borderTop: '1px solid var(--line)',
+            }}
+          >
+            <span className="field-hint mono" style={{ fontSize: '0.78rem' }}>
+              Página {currentPage} de {totalPages}
+            </span>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={loading || !hasPrevPage}
+                onClick={() => setOffset((prev) => Math.max(0, prev - LOGS_PAGE_SIZE))}
+              >
+                ← Anterior
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={loading || !hasNextPage}
+                onClick={() => setOffset((prev) => prev + LOGS_PAGE_SIZE)}
+              >
+                Siguiente →
+              </button>
+            </div>
+          </div>
+        ) : null}
       </section>
     </>
   );

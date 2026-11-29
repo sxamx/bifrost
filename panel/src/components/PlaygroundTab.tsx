@@ -174,6 +174,7 @@ function advanceUtf16Index(target: string, currentIndex: number, step: number): 
 
 export const PlaygroundTab: React.FC = () => {
   const [models, setModels] = useState<ProviderModelItem[]>([]);
+  const [disabledModelsMap, setDisabledModelsMap] = useState<Record<string, ProviderModelItem>>({});
   const [modelsLoading, setModelsLoading] = useState(true);
 
   // HU-43 / HU-43b Encrypted Per-Account Chat History State
@@ -363,8 +364,11 @@ export const PlaygroundTab: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!chatToDelete && !clearModalOpen) return;
     setModalError(null);
+  }, [chatToDelete, clearModalOpen]);
+
+  useEffect(() => {
+    if (!chatToDelete && !clearModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !modalBusy) {
         setChatToDelete(null);
@@ -492,8 +496,14 @@ export const PlaygroundTab: React.FC = () => {
             .map(mapStoredMessageToTurn)
         );
         const list = activeModels ?? models;
-        if (detail.chat.modelFullId && list.some((m) => m.fullId === detail.chat.modelFullId)) {
-          setSelectedModel(detail.chat.modelFullId);
+        if (detail.chat.modelFullId) {
+          const isKnownActive = list.some((m) => m.fullId === detail.chat.modelFullId);
+          if (isKnownActive || detail.chat.modelFullId in disabledModelsMap) {
+            setSelectedModel(detail.chat.modelFullId);
+          } else {
+            // Preserve stored model ID even if retired/disabled so the disabled warning is shown (LOG-14)
+            setSelectedModel(detail.chat.modelFullId);
+          }
         }
         applyChatSettings(detail.settings ?? detail.chat.settings ?? null);
         if (inProgress) {
@@ -531,14 +541,21 @@ export const PlaygroundTab: React.FC = () => {
     Promise.allSettled([api.getModels(), api.getPlaygroundChats()]).then(
       async ([modelsRes, chatsRes]) => {
         if (cancelled) return;
-        const activeModels =
-          modelsRes.status === 'fulfilled'
-            ? modelsRes.value.filter((m) => m.active !== false && !m.disabledByAdmin)
-            : [];
+        const allFetched = modelsRes.status === 'fulfilled' ? modelsRes.value : [];
+        const activeModels = allFetched.filter((m) => m.active !== false && !m.disabledByAdmin);
+        const disabledMap: Record<string, ProviderModelItem> = {};
+        for (const m of allFetched) {
+          if (m.active === false || m.disabledByAdmin) {
+            disabledMap[m.fullId] = m;
+          }
+        }
         setModels(activeModels);
+        setDisabledModelsMap(disabledMap);
         if (activeModels.length > 0) {
           setSelectedModel((prev) =>
-            prev && activeModels.some((m) => m.fullId === prev) ? prev : activeModels[0].fullId
+            prev && (activeModels.some((m) => m.fullId === prev) || Boolean(disabledMap[prev]))
+              ? prev
+              : activeModels[0].fullId
           );
         }
         setModelsLoading(false);
@@ -577,8 +594,41 @@ export const PlaygroundTab: React.FC = () => {
   }, [turns, streamingContent, streamingReasoning, activeChatInProgress]);
 
   const currentModelObj = models.find((m) => m.fullId === selectedModel) ?? null;
+  const disabledModelObj = !currentModelObj && selectedModel ? disabledModelsMap[selectedModel] ?? null : null;
+  const isSelectedModelDisabled = Boolean(
+    selectedModel && !modelsLoading && !currentModelObj
+  );
   const supportsReasoning = Boolean(currentModelObj?.capabilities?.reasoning);
   const activeChat = chats.find((c) => c.id === activeChatId) ?? null;
+
+  function handleCancelGeneration() {
+    const partialText = streamTargetContentRef.current || streamDisplayedContentRef.current;
+    const partialReasoning =
+      streamTargetReasoningRef.current || streamDisplayedReasoningRef.current;
+    abortLocalStream();
+    stopBackgroundPolling();
+    setActiveChatInProgress(false);
+    if (activeChatIdRef.current) {
+      const targetId = activeChatIdRef.current;
+      setChats((prev) =>
+        prev.map((c) => (c.id === targetId ? { ...c, inProgress: false } : c))
+      );
+    }
+    if (partialText || partialReasoning) {
+      setTurns((prev) => [
+        ...prev,
+        {
+          id: `a-cancel-${Date.now()}`,
+          role: 'assistant',
+          content: partialText || '(Generación detenida antes de emitir texto)',
+          reasoningContent: partialReasoning || undefined,
+          model: selectedModel || undefined,
+          createdAt: Date.now(),
+        },
+      ]);
+    }
+    setChatError('Generación cancelada.');
+  }
 
   function buildCurrentSettings(overrides?: Partial<PlaygroundChatSettings>): PlaygroundChatSettings {
     return {
@@ -791,7 +841,9 @@ export const PlaygroundTab: React.FC = () => {
     setHistoryError(null);
 
     const cleanPrompt = promptInput.trim();
-    if (!cleanPrompt || !selectedModel || sending || activeChatInProgress) return;
+    if (!cleanPrompt || !selectedModel || isSelectedModelDisabled || sending || activeChatInProgress) {
+      return;
+    }
 
     clearSettingsDebounce();
     const effectiveMaxTokens = parseClampedMaxTokens(maxTokensInput);
@@ -1253,6 +1305,13 @@ export const PlaygroundTab: React.FC = () => {
                     onChange={(e) => handleModelChange(e.target.value)}
                     disabled={sending || activeChatInProgress}
                   >
+                    {isSelectedModelDisabled ? (
+                      <option value={selectedModel}>
+                        {disabledModelObj
+                          ? `${disabledModelObj.name} (${selectedModel}) — Deshabilitado`
+                          : `${selectedModel} — Deshabilitado / No disponible`}
+                      </option>
+                    ) : null}
                     {models.map((m) => (
                       <option key={m.fullId} value={m.fullId}>
                         {m.name} ({m.fullId})
@@ -1263,6 +1322,9 @@ export const PlaygroundTab: React.FC = () => {
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                {isSelectedModelDisabled ? (
+                  <span className="status-badge error">Modelo deshabilitado</span>
+                ) : null}
                 <span className="meta-tag mono" title="Temperatura y tope de salida activos">
                   T={temperature.toFixed(1)} · {parseClampedMaxTokens(maxTokensInput)} tok
                 </span>
@@ -1276,6 +1338,25 @@ export const PlaygroundTab: React.FC = () => {
                 </button>
               </div>
             </div>
+
+            {isSelectedModelDisabled ? (
+              <div className="alert alert-warning" role="alert" style={{ marginTop: 10 }}>
+                <div style={{ flex: 1 }}>
+                  El modelo <code className="mono">{selectedModel}</code> está deshabilitado o ya no
+                  se encuentra activo. Selecciona otro modelo habilitado para continuar esta
+                  conversación.
+                </div>
+                {models.length > 0 ? (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => handleModelChange(models[0].fullId)}
+                  >
+                    Usar {models[0].name}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
 
             {paramsOpen ? (
               <div className="pg-params-drawer">
@@ -1554,12 +1635,14 @@ export const PlaygroundTab: React.FC = () => {
               placeholder={
                 models.length === 0
                   ? 'Instala y detecta al menos un modelo para enviar mensajes…'
-                  : activeChatInProgress
-                    ? 'Esperando a que termine la respuesta en segundo plano…'
-                    : 'Escribe tu prompt aquí (Ctrl+Enter o botón Enviar)…'
+                  : isSelectedModelDisabled
+                    ? 'Este modelo está deshabilitado. Selecciona un modelo activo arriba…'
+                    : activeChatInProgress
+                      ? 'Esperando a que termine la respuesta en segundo plano…'
+                      : 'Escribe tu prompt aquí (Ctrl+Enter o botón Enviar)…'
               }
               value={promptInput}
-              disabled={sending || activeChatInProgress || models.length === 0}
+              disabled={sending || activeChatInProgress || models.length === 0 || isSelectedModelDisabled}
               onChange={(e) => setPromptInput(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
@@ -1567,15 +1650,29 @@ export const PlaygroundTab: React.FC = () => {
                 }
               }}
             />
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={
-                sending || activeChatInProgress || models.length === 0 || !promptInput.trim()
-              }
-            >
-              {sending || activeChatInProgress ? 'Generando…' : 'Enviar'}
-            </button>
+            {sending ? (
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={handleCancelGeneration}
+                title="Cancelar generación en curso"
+              >
+                Detener
+              </button>
+            ) : (
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={
+                  activeChatInProgress ||
+                  models.length === 0 ||
+                  isSelectedModelDisabled ||
+                  !promptInput.trim()
+                }
+              >
+                {activeChatInProgress ? 'Generando…' : 'Enviar'}
+              </button>
+            )}
           </form>
         </section>
       </div>
