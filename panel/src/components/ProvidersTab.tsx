@@ -459,6 +459,66 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
     return affected;
   }
 
+  function buildSensitiveItemsFromServerChanges(
+    rawChanges: unknown,
+    fallbackProviderId?: string
+  ): PendingSensitiveManifestUpdate['items'] {
+    const fieldLabels: Record<string, { field: SensitiveManifestChange['field']; label: string }> = {
+      baseUrl: { field: 'baseUrl', label: 'Endpoint base (baseUrl)' },
+      auth: { field: 'auth', label: 'Autenticación (auth)' },
+      sourceId: { field: 'sourceId', label: 'Origen de catálogo (sourceId)' },
+    };
+    const formatVal = (val: unknown, isSource: boolean): string => {
+      if (val === null || val === undefined || val === '') {
+        return isSource ? '(local / sin origen)' : '(vacío)';
+      }
+      if (typeof val === 'string') return val;
+      try {
+        return JSON.stringify(val);
+      } catch {
+        return String(val);
+      }
+    };
+
+    const grouped = new Map<string, PendingSensitiveManifestUpdate['items'][number]>();
+    if (Array.isArray(rawChanges)) {
+      for (const entry of rawChanges) {
+        if (!entry || typeof entry !== 'object') continue;
+        const rec = entry as Record<string, unknown>;
+        const pid =
+          typeof rec.providerId === 'string' && rec.providerId.trim().length > 0
+            ? rec.providerId.trim()
+            : fallbackProviderId || 'proveedor';
+        const rawField = typeof rec.field === 'string' ? rec.field : 'baseUrl';
+        const mapped = fieldLabels[rawField] ?? {
+          field: 'baseUrl' as const,
+          label: rawField,
+        };
+        const isSource = mapped.field === 'sourceId';
+        const before = formatVal(rec.previous ?? rec.before, isSource);
+        const after = formatVal(rec.next ?? rec.after, isSource);
+        const existing = grouped.get(pid);
+        const change: SensitiveManifestChange = {
+          field: mapped.field,
+          label: mapped.label,
+          before,
+          after,
+        };
+        if (existing) {
+          existing.changes.push(change);
+        } else {
+          const prov = providers.find((p) => p.id === pid);
+          grouped.set(pid, {
+            providerId: pid,
+            providerName: prov?.name ?? pid,
+            changes: [change],
+          });
+        }
+      }
+    }
+    return Array.from(grouped.values());
+  }
+
   async function executeUpdateInstalledProviders(providerId?: string, fromModal = false) {
     setGlobalError(null);
     setGlobalBanner(null);
@@ -469,7 +529,7 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
       setUpdatingAllProviders(true);
     }
     try {
-      const res = await api.updateInstalledMarketplaceProviders(providerId);
+      const res = await api.updateInstalledMarketplaceProviders(providerId, fromModal);
       const updatedCount = res.updated.length;
       const skippedCount = res.skipped.length;
       setPendingSensitiveUpdate(null);
@@ -482,6 +542,40 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
       );
       await Promise.all([onProvidersChanged(), loadCatalog(false)]);
     } catch (err) {
+      if (
+        !fromModal &&
+        err instanceof ApiError &&
+        err.status === 409 &&
+        err.data.code === 'MANIFEST_SENSITIVE_CHANGE'
+      ) {
+        const serverItems = buildSensitiveItemsFromServerChanges(err.data.changes, providerId);
+        const fallbackItems =
+          serverItems.length > 0 ? serverItems : collectSensitiveManifestChanges(providerId);
+        if (fallbackItems.length > 0) {
+          setPendingSensitiveUpdate({ providerId, items: fallbackItems });
+          return;
+        }
+        const targetProv = providerId ? providers.find((p) => p.id === providerId) : null;
+        setPendingSensitiveUpdate({
+          providerId,
+          items: [
+            {
+              providerId: providerId || 'marketplace',
+              providerName: targetProv?.name ?? 'Proveedores instalados',
+              changes: [
+                {
+                  field: 'baseUrl',
+                  label: 'Cambio sensible detectado por el servidor',
+                  before: 'Configuración actual',
+                  after: err.message,
+                },
+              ],
+            },
+          ],
+        });
+        return;
+      }
+
       const msg =
         err instanceof ApiError
           ? err.message

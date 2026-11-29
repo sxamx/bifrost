@@ -621,6 +621,12 @@ function normalizeExitNode(raw: unknown): ExitNodeItem {
     name: String(r.name ?? 'Nodo'),
     mode: rawMode,
     endpoint: String(r.endpoint ?? ''),
+    tlsFingerprint:
+      typeof r.tlsFingerprint === 'string' && r.tlsFingerprint.trim().length > 0
+        ? r.tlsFingerprint.trim()
+        : typeof r.tls_fingerprint === 'string' && r.tls_fingerprint.trim().length > 0
+          ? r.tls_fingerprint.trim()
+          : null,
     commit:
       typeof r.commit === 'string'
         ? r.commit
@@ -2472,11 +2478,19 @@ export const api = {
   },
 
   async updateInstalledMarketplaceProviders(
-    providerId?: string
+    providerId?: string,
+    confirmSensitiveChange?: boolean
   ): Promise<MarketplaceUpdateResult> {
+    const body: Record<string, unknown> = {};
+    if (providerId) {
+      body.providerId = providerId;
+    }
+    if (confirmSensitiveChange === true) {
+      body.confirmSensitiveChange = true;
+    }
     const raw = await request<unknown>('/api/marketplace/update-installed', {
       method: 'POST',
-      body: JSON.stringify(providerId ? { providerId } : {}),
+      body: JSON.stringify(body),
     });
     const r = asRecord(raw);
     const providersList = Array.isArray(r.providers) ? r.providers : [];

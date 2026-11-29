@@ -587,6 +587,7 @@ export interface ExitNodeItem {
   name: string;
   mode: NodeMode;
   endpoint: string;
+  tlsFingerprint?: string | null;
   commit?: string | null;
   updateAvailable?: boolean | null;
   status: NodeStatus;

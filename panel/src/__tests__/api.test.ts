@@ -873,4 +873,106 @@ describe('panel/src/api.ts', () => {
       });
     });
   });
+
+  describe('Exit nodes tlsFingerprint normalization (LOG-17) & sensitive manifest updates (BF-02)', () => {
+    it('preserves tlsFingerprint from GET /api/nodes in camelCase, snake_case, and null', async () => {
+      const fpA = 'A1B2C3D4'.repeat(8);
+      const fpB = 'F0E1D2C3'.repeat(8);
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({
+          nodes: [
+            {
+              id: 'node-pub-1',
+              name: 'Public Camel',
+              mode: 'public_ip',
+              endpoint: '203.0.113.10:9443',
+              tlsFingerprint: fpA,
+              status: 'online',
+              lastSeenAt: 1795564800000,
+              lastRotatedAt: null,
+            },
+            {
+              id: 'node-pub-2',
+              name: 'Public Snake',
+              mode: 'public_ip',
+              endpoint: '203.0.113.11:9443',
+              tls_fingerprint: fpB,
+              status: 'online',
+              last_seen_at: 1795564800000,
+              last_rotated_at: null,
+            },
+            {
+              id: 'node-ts-1',
+              name: 'Tailscale Node',
+              mode: 'tailscale',
+              endpoint: '100.64.0.10:9443',
+              status: 'online',
+              lastSeenAt: null,
+              lastRotatedAt: null,
+            },
+          ],
+        })
+      );
+
+      const nodes = await api.getNodes();
+      expect(nodes).toHaveLength(3);
+      expect(nodes[0]?.tlsFingerprint).toBe(fpA);
+      expect(nodes[1]?.tlsFingerprint).toBe(fpB);
+      expect(nodes[2]?.tlsFingerprint).toBeNull();
+    });
+
+    it('sends confirmSensitiveChange: true only when explicitly confirmed and preserves 409 MANIFEST_SENSITIVE_CHANGE payload', async () => {
+      fetchMock
+        .mockResolvedValueOnce(
+          jsonResponse(
+            {
+              code: 'MANIFEST_SENSITIVE_CHANGE',
+              requiresConfirmation: true,
+              changes: [
+                {
+                  providerId: 'groq',
+                  field: 'baseUrl',
+                  previous: 'https://api.groq.com/openai/v1',
+                  next: 'https://api-v2.groq.com/openai/v1',
+                },
+              ],
+              message: 'Sensitive fields changed',
+            },
+            409
+          )
+        )
+        .mockResolvedValueOnce(
+          jsonResponse({
+            ok: true,
+            updated: ['groq'],
+            skipped: [],
+            providers: [],
+          })
+        );
+
+      let caught: unknown;
+      try {
+        await api.updateInstalledMarketplaceProviders('groq');
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(ApiError);
+      const apiErr = caught as ApiError;
+      expect(apiErr.status).toBe(409);
+      expect(apiErr.data.code).toBe('MANIFEST_SENSITIVE_CHANGE');
+      expect(Array.isArray(apiErr.data.changes)).toBe(true);
+      expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+        providerId: 'groq',
+      });
+
+      const confirmed = await api.updateInstalledMarketplaceProviders('groq', true);
+      expect(confirmed.ok).toBe(true);
+      expect(confirmed.updated).toEqual(['groq']);
+      expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
+        providerId: 'groq',
+        confirmSensitiveChange: true,
+      });
+    });
+  });
 });

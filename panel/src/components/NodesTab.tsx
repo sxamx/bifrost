@@ -573,11 +573,7 @@ export const NodesTab: React.FC<NodesTabProps> = ({
                         </strong>
                       </span>
                       {node.mode === 'public_ip' ? (() => {
-                        const fp =
-                          (node as ExitNodeItem & { tlsFingerprint?: string | null })
-                            .tlsFingerprint ??
-                          pinnedFingerprintsByNodeId[node.id] ??
-                          null;
+                        const fp = node.tlsFingerprint ?? pinnedFingerprintsByNodeId[node.id] ?? null;
                         return (
                           <span>
                             Seguridad TLS:{' '}
@@ -812,9 +808,7 @@ export const NodesTab: React.FC<NodesTabProps> = ({
             ) : null}
 
             {(() => {
-              const fp =
-                (createdResult.node as ExitNodeItem & { tlsFingerprint?: string | null })
-                  .tlsFingerprint ?? createdTlsFingerprint;
+              const fp = createdResult.node.tlsFingerprint ?? createdTlsFingerprint;
               return fp ? (
                 <div
                   style={{

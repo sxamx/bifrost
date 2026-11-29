@@ -771,8 +771,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
           updateStatus.dockerImageBuilding === true &&
           !updateStatus.updateAvailable;
         const isDockerImageNotReady =
-          updateStatus?.runtimeMode === 'docker' &&
-          (updateStatus.dockerImageBuilding === true || updateStatus.dockerImageReady === false);
+          updateStatus?.runtimeMode === 'docker' && updateStatus.dockerImageReady === false;
         const safeCommitHref =
           updateStatus?.updateAvailable || isDockerImageBuilding
             ? safeExternalHref(updateStatus?.latestCommitUrl)
