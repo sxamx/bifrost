@@ -378,6 +378,56 @@ export interface FreeQuotaStatus {
   providers: ProviderAdaptiveQuota[];
 }
 
+export type QuotaCalibrationStatus = 'green' | 'red' | 'neutral';
+export type QuotaCalibrationGranularity = 'hour' | 'day';
+export type QuotaCalibrationRange = '24h' | '7d' | '30d';
+
+export interface QuotaCalibrationSummary {
+  totalBuckets: number;
+  evaluatedBuckets: number;
+  greenCount: number;
+  redCount: number;
+  neutralCount: number;
+  accuracyPct: number | null;
+  meanAbsErrorPct: number | null;
+}
+
+export interface QuotaCalibrationBucket {
+  bucketStart: number;
+  bucketStartIso: string;
+  label: string;
+  unit: QuotaUnit;
+  predictedLimit: number | null;
+  latestPredictedLimit: number | null;
+  confidence: QuotaConfidence;
+  usableKeysCount: number;
+  actualUsed: number;
+  allKeysExhausted: boolean;
+  exhaustedAt: string | null;
+  exhaustedUsed: number | null;
+  deltaPct: number | null;
+  status: QuotaCalibrationStatus;
+  updatedAt: string;
+}
+
+export interface ProviderQuotaCalibration {
+  providerId: string;
+  providerName: string;
+  unit: QuotaUnit;
+  activeWindow: ProviderRateLimitWindow;
+  summary: QuotaCalibrationSummary;
+  buckets: QuotaCalibrationBucket[];
+}
+
+export interface QuotaCalibrationReport {
+  granularity: QuotaCalibrationGranularity;
+  range: QuotaCalibrationRange;
+  tolerancePct: number;
+  generatedAt: string;
+  summary: QuotaCalibrationSummary;
+  providers: ProviderQuotaCalibration[];
+}
+
 export interface MetricsSummary {
   quotaPercentageRemaining: number | null;
   usedTokensToday: number;

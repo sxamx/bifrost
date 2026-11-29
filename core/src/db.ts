@@ -228,6 +228,26 @@ CREATE TABLE IF NOT EXISTS playground_messages (
 
 CREATE INDEX IF NOT EXISTS idx_playground_messages_chat_created
   ON playground_messages(chat_id, created_at ASC);
+
+-- Diagnóstico de calibración de cuotas adaptativas (Predicho vs Real)
+CREATE TABLE IF NOT EXISTS quota_calibration_snapshots (
+  provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+  granularity TEXT NOT NULL CHECK (granularity IN ('hour', 'day')),
+  bucket_start INTEGER NOT NULL,
+  unit TEXT NOT NULL CHECK (unit IN ('requests', 'tokens', 'none')),
+  predicted_limit INTEGER,
+  latest_predicted_limit INTEGER,
+  confidence TEXT NOT NULL DEFAULT 'inferred',
+  usable_keys_count INTEGER NOT NULL DEFAULT 0,
+  actual_used INTEGER NOT NULL DEFAULT 0,
+  all_keys_exhausted INTEGER NOT NULL DEFAULT 0,
+  exhausted_at INTEGER,
+  exhausted_used INTEGER,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (provider_id, granularity, bucket_start)
+);
+
+CREATE INDEX IF NOT EXISTS idx_quota_cal_gran_bucket ON quota_calibration_snapshots(granularity, bucket_start);
 `;
 
 function ensureNodesColumns(db: DatabaseSync): void {

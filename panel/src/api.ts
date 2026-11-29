@@ -59,11 +59,18 @@ import type {
   ProviderManifest,
   ProviderModelItem,
   ProviderPrivacyConfig,
+  ProviderQuotaCalibration,
   ProviderRateLimitKind,
   ProviderRateLimitWindow,
   ProviderReliabilityEntry,
   ProviderSummary,
   ProvidersResponse,
+  QuotaCalibrationBucket,
+  QuotaCalibrationGranularity,
+  QuotaCalibrationRange,
+  QuotaCalibrationReport,
+  QuotaCalibrationStatus,
+  QuotaCalibrationSummary,
   QuotaConfidence,
   QuotaResetMode,
   QuotaUnit,
@@ -2864,7 +2871,164 @@ export const api = {
       method: 'DELETE',
     });
   },
+
+  /* Admin Developer Diagnostics — Quota Calibration (Predicho vs Real) */
+
+  async getQuotaCalibration(options?: {
+    providerId?: string;
+    granularity?: QuotaCalibrationGranularity;
+    range?: QuotaCalibrationRange;
+  }): Promise<QuotaCalibrationReport> {
+    const params = new URLSearchParams();
+    if (options?.providerId) {
+      params.set('providerId', options.providerId);
+    }
+    if (options?.granularity) {
+      params.set('granularity', options.granularity);
+    }
+    if (options?.range) {
+      params.set('range', options.range);
+    }
+    const query = params.toString();
+    const url = query
+      ? `/api/admin/quota-calibration?${query}`
+      : '/api/admin/quota-calibration';
+    const raw = await request<unknown>(url, { method: 'GET' });
+    const fallbackGranularity: QuotaCalibrationGranularity =
+      options?.granularity ?? 'day';
+    const fallbackRange: QuotaCalibrationRange =
+      options?.range ?? (fallbackGranularity === 'hour' ? '24h' : '7d');
+    return normalizeQuotaCalibrationReport(raw, fallbackGranularity, fallbackRange);
+  },
 };
+
+function normalizeQuotaCalibrationStatus(raw: unknown): QuotaCalibrationStatus {
+  if (raw === 'green' || raw === 'red' || raw === 'neutral') {
+    return raw;
+  }
+  return 'neutral';
+}
+
+function normalizeQuotaConfidenceValue(raw: unknown): QuotaConfidence {
+  if (raw === 'header_exact' || raw === 'configured' || raw === 'inferred') {
+    return raw;
+  }
+  return 'inferred';
+}
+
+function normalizeQuotaCalibrationSummary(raw: unknown): QuotaCalibrationSummary {
+  const r = asRecord(raw);
+  return {
+    totalBuckets: asNum(r.totalBuckets ?? r.total_buckets, 0),
+    evaluatedBuckets: asNum(r.evaluatedBuckets ?? r.evaluated_buckets, 0),
+    greenCount: asNum(r.greenCount ?? r.green_count, 0),
+    redCount: asNum(r.redCount ?? r.red_count, 0),
+    neutralCount: asNum(r.neutralCount ?? r.neutral_count, 0),
+    accuracyPct: asNullableNum(r.accuracyPct ?? r.accuracy_pct),
+    meanAbsErrorPct: asNullableNum(r.meanAbsErrorPct ?? r.mean_abs_error_pct),
+  };
+}
+
+function normalizeQuotaCalibrationBucket(raw: unknown): QuotaCalibrationBucket {
+  const r = asRecord(raw);
+  const bucketStart = asNum(r.bucketStart ?? r.bucket_start, 0);
+  const bucketStartIso =
+    typeof r.bucketStartIso === 'string'
+      ? r.bucketStartIso
+      : typeof r.bucket_start_iso === 'string'
+        ? r.bucket_start_iso
+        : bucketStart > 0
+          ? new Date(bucketStart * 1000).toISOString()
+          : '';
+  const rawUnit = r.unit;
+  const unit: QuotaUnit =
+    rawUnit === 'requests' || rawUnit === 'tokens' || rawUnit === 'none'
+      ? rawUnit
+      : 'requests';
+  const exhaustedAtRaw = r.exhaustedAt ?? r.exhausted_at;
+  const exhaustedAt =
+    typeof exhaustedAtRaw === 'string' && exhaustedAtRaw.length > 0
+      ? exhaustedAtRaw
+      : typeof exhaustedAtRaw === 'number' && Number.isFinite(exhaustedAtRaw)
+        ? new Date(exhaustedAtRaw * 1000).toISOString()
+        : null;
+  const updatedAtRaw = r.updatedAt ?? r.updated_at;
+  const updatedAt =
+    typeof updatedAtRaw === 'string'
+      ? updatedAtRaw
+      : typeof updatedAtRaw === 'number' && Number.isFinite(updatedAtRaw)
+        ? new Date(updatedAtRaw * 1000).toISOString()
+        : '';
+
+  return {
+    bucketStart,
+    bucketStartIso,
+    label: String(r.label ?? bucketStartIso),
+    unit,
+    predictedLimit: asNullableNum(r.predictedLimit ?? r.predicted_limit),
+    latestPredictedLimit: asNullableNum(r.latestPredictedLimit ?? r.latest_predicted_limit),
+    confidence: normalizeQuotaConfidenceValue(r.confidence),
+    usableKeysCount: asNum(r.usableKeysCount ?? r.usable_keys_count, 0),
+    actualUsed: asNum(r.actualUsed ?? r.actual_used, 0),
+    allKeysExhausted: Boolean(r.allKeysExhausted ?? r.all_keys_exhausted ?? false),
+    exhaustedAt,
+    exhaustedUsed: asNullableNum(r.exhaustedUsed ?? r.exhausted_used),
+    deltaPct: asNullableNum(r.deltaPct ?? r.delta_pct),
+    status: normalizeQuotaCalibrationStatus(r.status),
+    updatedAt,
+  };
+}
+
+function normalizeProviderQuotaCalibration(raw: unknown): ProviderQuotaCalibration {
+  const r = asRecord(raw);
+  const rawUnit = r.unit;
+  const unit: QuotaUnit =
+    rawUnit === 'requests' || rawUnit === 'tokens' || rawUnit === 'none'
+      ? rawUnit
+      : 'requests';
+  const bucketsRaw = Array.isArray(r.buckets) ? r.buckets : [];
+  const providerId = String(r.providerId ?? r.provider_id ?? '');
+  return {
+    providerId,
+    providerName: String(r.providerName ?? r.provider_name ?? providerId),
+    unit,
+    activeWindow: normalizeRateLimitWindow(r.activeWindow ?? r.active_window),
+    summary: normalizeQuotaCalibrationSummary(r.summary),
+    buckets: bucketsRaw.map(normalizeQuotaCalibrationBucket),
+  };
+}
+
+function normalizeQuotaCalibrationReport(
+  raw: unknown,
+  fallbackGranularity: QuotaCalibrationGranularity,
+  fallbackRange: QuotaCalibrationRange
+): QuotaCalibrationReport {
+  const r = asRecord(raw);
+  const rawGranularity = r.granularity;
+  const granularity: QuotaCalibrationGranularity =
+    rawGranularity === 'hour' || rawGranularity === 'day'
+      ? rawGranularity
+      : fallbackGranularity;
+  const rawRange = r.range;
+  const range: QuotaCalibrationRange =
+    rawRange === '24h' || rawRange === '7d' || rawRange === '30d'
+      ? rawRange
+      : fallbackRange;
+  const providersRaw = Array.isArray(r.providers) ? r.providers : [];
+  return {
+    granularity,
+    range,
+    tolerancePct: asNum(r.tolerancePct ?? r.tolerance_pct, 10),
+    generatedAt:
+      typeof r.generatedAt === 'string'
+        ? r.generatedAt
+        : typeof r.generated_at === 'string'
+          ? r.generated_at
+          : '',
+    summary: normalizeQuotaCalibrationSummary(r.summary),
+    providers: providersRaw.map(normalizeProviderQuotaCalibration),
+  };
+}
 
 function normalizePlaygroundChatSettings(raw: unknown): PlaygroundChatSettings | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;

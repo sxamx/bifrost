@@ -81,6 +81,7 @@ describe('Phase 1 Backend Acceptance Tests', () => {
           'playground_messages',
           'provider_keys',
           'providers',
+          'quota_calibration_snapshots',
           'sessions',
           'system_logs',
           'usage_logs',
