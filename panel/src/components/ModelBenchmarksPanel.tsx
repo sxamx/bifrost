@@ -1,13 +1,84 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { api, ApiError } from '../api';
 import type {
   ArtificialWatchAxis,
   BenchmarkSourceKey,
+  EpochBenchmarkRun,
   ModelBenchmarksData,
   ProviderModelItem,
 } from '../types';
 import { InfoTip } from './InfoTip';
 import { BenchmarkSourceIcon } from './ProviderLogo';
+import { safeExternalHref } from '../utils/safeExternalHref';
+
+const CC_BY_4_URL = 'https://creativecommons.org/licenses/by/4.0/';
+
+function resolveLicenseHref(license: string | null | undefined, licenseUrl?: string | null): string | null {
+  const explicit = safeExternalHref(licenseUrl);
+  if (explicit) return explicit;
+  if (license && /cc[\s-]*by[\s-]*4\.0/i.test(license)) {
+    return CC_BY_4_URL;
+  }
+  return null;
+}
+
+function isEpochDatasetUnitScale(runs: EpochBenchmarkRun[]): boolean {
+  const unlabelled = runs.filter((r) => !(r.unit ?? '').trim());
+  if (unlabelled.length === 0) return false;
+  return unlabelled.some((r) => r.score > 0 && r.score <= 1) && unlabelled.every((r) => r.score <= 1);
+}
+
+function normalizeEpochRunScore(
+  run: EpochBenchmarkRun,
+  datasetIsUnitScale = false
+): {
+  pct: number;
+  displayValue: string;
+  stderrDisplay: string | null;
+} {
+  const unitClean = (run.unit ?? '').trim();
+  const unitLower = unitClean.toLowerCase();
+  const isExplicitPctUnit = unitClean === '%';
+  const isExplicitRatioUnit =
+    unitLower === 'ratio' ||
+    unitLower === 'fraction' ||
+    unitLower === 'proportion' ||
+    unitLower === '0..1';
+  const isPercentScale = !unitClean || isExplicitPctUnit || isExplicitRatioUnit;
+
+  // Explicit '%' is already 0..100 (never multiply small real scores like 0.8% by 100);
+  // explicit ratio units always scale 0..1 -> 0..100%; undeclared units scale when 0..1.
+  const shouldScaleScore = isExplicitPctUnit
+    ? false
+    : isExplicitRatioUnit
+      ? run.score >= 0 && run.score <= 1
+      : !unitClean && ((run.score > 0 && run.score <= 1) || (run.score === 0 && datasetIsUnitScale));
+
+  const shouldScaleStderr = isExplicitPctUnit
+    ? false
+    : isExplicitRatioUnit
+      ? true
+      : !unitClean &&
+        (shouldScaleScore ||
+          (run.score === 0 &&
+            (datasetIsUnitScale || (run.stderr !== null && run.stderr > 0 && run.stderr < 0.5))));
+
+  const scaledScore = shouldScaleScore ? run.score * 100 : run.score;
+  const scaledStderr =
+    run.stderr !== null
+      ? shouldScaleStderr && run.stderr >= 0 && run.stderr <= 1
+        ? run.stderr * 100
+        : run.stderr
+      : null;
+  const displayUnit = isPercentScale ? '%' : ` ${unitClean}`;
+  return {
+    pct: Math.max(0, Math.min(100, scaledScore)),
+    displayValue: `${scaledScore.toFixed(1)}${displayUnit}`,
+    stderrDisplay:
+      scaledStderr !== null ? `±${scaledStderr.toFixed(2)}${isPercentScale ? '%' : ''}` : null,
+  };
+}
 
 interface ModelBenchmarksPanelProps {
   fullId: string;
@@ -22,22 +93,126 @@ interface TechTermProps {
   onOpenMethodology: () => void;
 }
 
-const TechTerm: React.FC<TechTermProps> = ({ term, tip, onOpenMethodology }) => (
-  <button
-    type="button"
-    className="term-chip"
-    onClick={onOpenMethodology}
-    aria-label={`${term}: ${tip}. Haz clic para abrir metodología detallada.`}
-  >
-    <span>{term}</span>
-    <span aria-hidden="true" style={{ fontSize: '0.72rem', opacity: 0.85 }}>
-      ⓘ
-    </span>
-    <span className="term-popup" role="tooltip">
-      {tip}
-    </span>
-  </button>
-);
+const TechTerm: React.FC<TechTermProps> = ({ term, tip, onOpenMethodology }) => {
+  const [hovered, setHovered] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const [coords, setCoords] = useState<{ top: number; left: number; below: boolean } | null>(null);
+  const btnRef = useRef<HTMLButtonElement | null>(null);
+  const visible = hovered || pinned;
+
+  const updatePosition = useCallback(() => {
+    const el = btnRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const vw = window.innerWidth || 360;
+    const margin = 12;
+    const maxBubbleW = Math.min(264, vw - margin * 2);
+    const halfW = maxBubbleW / 2;
+    const centerX = rect.left + rect.width / 2;
+    const clampedLeft = Math.max(margin + halfW, Math.min(vw - margin - halfW, centerX));
+    const below = rect.top < 116;
+    const top = below ? rect.bottom + 8 : rect.top - 8;
+    setCoords({ top, left: clampedLeft, below });
+  }, []);
+
+  useEffect(() => {
+    if (!visible) return;
+    updatePosition();
+    const onRelayout = () => updatePosition();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setHovered(false);
+        setPinned(false);
+      }
+    };
+    window.addEventListener('scroll', onRelayout, true);
+    window.addEventListener('resize', onRelayout);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('scroll', onRelayout, true);
+      window.removeEventListener('resize', onRelayout);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [visible, updatePosition]);
+
+  useEffect(() => {
+    if (!pinned) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (btnRef.current && btnRef.current.contains(e.target as Node)) return;
+      setPinned(false);
+      setHovered(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, [pinned]);
+
+  function handleClick(e: React.MouseEvent<HTMLButtonElement>) {
+    // On coarse/touch pointers, first tap reveals the tooltip; second tap opens methodology
+    const isCoarsePointer =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+    if (isCoarsePointer && !pinned) {
+      e.preventDefault();
+      setPinned(true);
+      return;
+    }
+    setPinned(false);
+    setHovered(false);
+    onOpenMethodology();
+  }
+
+  return (
+    <>
+      <button
+        ref={btnRef}
+        type="button"
+        className="term-chip"
+        aria-expanded={visible}
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
+        onFocus={() => setHovered(true)}
+        onBlur={() => {
+          setHovered(false);
+          setPinned(false);
+        }}
+        onClick={handleClick}
+        aria-label={`${term}: ${tip}. Haz clic para abrir metodología detallada.`}
+      >
+        <span>{term}</span>
+        <span aria-hidden="true" style={{ fontSize: '0.72rem', opacity: 0.85 }}>
+          ⓘ
+        </span>
+      </button>
+      {visible && coords && typeof document !== 'undefined'
+        ? createPortal(
+            <span
+              role="tooltip"
+              className={`term-popup-portal${coords.below ? ' below' : ''}`}
+              style={{ top: coords.top, left: coords.left }}
+            >
+              {tip}
+              {pinned ? (
+                <span
+                  style={{
+                    display: 'block',
+                    marginTop: 4,
+                    fontSize: '10.5px',
+                    color: 'var(--accent)',
+                    fontWeight: 600,
+                  }}
+                >
+                  Toca de nuevo para ver metodología
+                </span>
+              ) : null}
+            </span>,
+            document.body
+          )
+        : null}
+    </>
+  );
+};
 
 function formatCapturedUtc(val: string | null | undefined): string {
   if (!val) return 'Fecha de captura no reportada';
@@ -793,17 +968,41 @@ export const ModelBenchmarksPanel: React.FC<ModelBenchmarksPanelProps> = ({
                 </>
               )}
 
-              <footer className="bench-attribution-footer">
-                <BenchmarkSourceIcon source="lmarena" size={15} />
-                <span>
-                  Fuente:{' '}
-                  <a href={data.lmarena.sourceUrl} target="_blank" rel="noopener noreferrer">
-                    LMArena ({data.lmarena.category})
-                  </a>
-                </span>
-                <span>· Licencia: {data.lmarena.license}</span>
-                <span>· Captura: {formatCapturedUtc(data.lmarena.capturedAt)}</span>
-              </footer>
+              {(() => {
+                const lmSourceHref = safeExternalHref(data.lmarena.sourceUrl);
+                const lmLicenseHref = resolveLicenseHref(
+                  data.lmarena.license,
+                  data.lmarena.licenseUrl
+                );
+                return (
+                  <footer className="bench-attribution-footer">
+                    <BenchmarkSourceIcon source="lmarena" size={15} />
+                    <span>
+                      Fuente:{' '}
+                      {lmSourceHref ? (
+                        <a href={lmSourceHref} target="_blank" rel="noopener noreferrer">
+                          LMArena ({data.lmarena.category})
+                        </a>
+                      ) : (
+                        <span>LMArena ({data.lmarena.category})</span>
+                      )}
+                    </span>
+                    {data.lmarena.license ? (
+                      <span>
+                        · Licencia:{' '}
+                        {lmLicenseHref ? (
+                          <a href={lmLicenseHref} target="_blank" rel="noopener noreferrer">
+                            {data.lmarena.license}
+                          </a>
+                        ) : (
+                          <span>{data.lmarena.license}</span>
+                        )}
+                      </span>
+                    ) : null}
+                    <span>· Captura: {formatCapturedUtc(data.lmarena.capturedAt)}</span>
+                  </footer>
+                );
+              })()}
             </div>
           ) : null}
 
@@ -938,21 +1137,41 @@ export const ModelBenchmarksPanel: React.FC<ModelBenchmarksPanelProps> = ({
                 </>
               )}
 
-              <footer className="bench-attribution-footer">
-                <BenchmarkSourceIcon source="artificialwatch" size={15} />
-                <span>
-                  Fuente:{' '}
-                  <a
-                    href={data.artificialwatch.sourceUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    ArtificialWatch
-                  </a>
-                </span>
-                <span>· Licencia: {data.artificialwatch.license}</span>
-                <span>· Captura: {formatCapturedUtc(data.artificialwatch.capturedAt)}</span>
-              </footer>
+              {(() => {
+                const awSourceHref = safeExternalHref(data.artificialwatch.sourceUrl);
+                const awLicenseHref = resolveLicenseHref(
+                  data.artificialwatch.license,
+                  data.artificialwatch.licenseUrl
+                );
+                return (
+                  <footer className="bench-attribution-footer">
+                    <BenchmarkSourceIcon source="artificialwatch" size={15} />
+                    <span>
+                      Fuente:{' '}
+                      {awSourceHref ? (
+                        <a href={awSourceHref} target="_blank" rel="noopener noreferrer">
+                          ArtificialWatch
+                        </a>
+                      ) : (
+                        <span>ArtificialWatch</span>
+                      )}
+                    </span>
+                    {data.artificialwatch.license ? (
+                      <span>
+                        · Licencia:{' '}
+                        {awLicenseHref ? (
+                          <a href={awLicenseHref} target="_blank" rel="noopener noreferrer">
+                            {data.artificialwatch.license}
+                          </a>
+                        ) : (
+                          <span>{data.artificialwatch.license}</span>
+                        )}
+                      </span>
+                    ) : null}
+                    <span>· Captura: {formatCapturedUtc(data.artificialwatch.capturedAt)}</span>
+                  </footer>
+                );
+              })()}
             </div>
           ) : null}
 
@@ -997,133 +1216,227 @@ export const ModelBenchmarksPanel: React.FC<ModelBenchmarksPanelProps> = ({
                 </button>
               </div>
 
-              {!data.epoch.available || data.epoch.runs.length === 0 ? (
+              {!data.epoch.available && data.epoch.runs.length === 0 && !data.epoch.eci ? (
                 <div className="empty-state" style={{ padding: '24px 18px' }}>
                   <p className="field-hint">
-                    Epoch AI no registra corridas internas verificadas con Inspect para este modelo.
+                    Epoch AI no registra corridas internas verificadas con Inspect ni índice ECI
+                    para este modelo.
                   </p>
                 </div>
               ) : (
                 <>
-                  {/* Vals AI style horizontal benchmark bars (from screenshots 162905.png / 162908.png) */}
-                  <div className="dual-cards-grid">
-                    {data.epoch.runs.map((run, idx) => {
-                      const pct = Math.max(2, Math.min(100, run.score));
-                      const col = tierColor(pct);
-                      return (
-                        <div key={`vals-bar-${run.benchmarkId}-${idx}`} className="horiz-err-item">
-                          <div
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              gap: 10,
-                            }}
-                          >
-                            <strong style={{ fontSize: '12.5px', color: 'var(--fg)' }}>
-                              {run.benchmarkName}
-                            </strong>
-                            <span
-                              className="meta-tag mono"
-                              title="Arnés de evaluación reproducible de Epoch AI"
-                            >
-                              Arnés: {run.harness || 'Inspect'}
-                            </span>
-                          </div>
-                          <span className="field-hint" style={{ fontSize: '11px' }}>
-                            Updated {run.evaluatedAt ?? 'reciente'}
-                            {run.stderr !== null ? ` · ±${run.stderr.toFixed(2)} stderr` : ''}
-                          </span>
-                          <div
-                            style={{
-                              display: 'grid',
-                              gridTemplateColumns: '1fr 64px',
-                              alignItems: 'center',
-                              gap: 12,
-                              marginTop: 4,
-                            }}
-                          >
-                            <div className="horiz-track">
-                              <div
-                                className="horiz-fill"
-                                style={{ width: `${pct}%`, background: col }}
-                              />
-                            </div>
-                            <span
-                              className="mono"
-                              style={{
-                                textAlign: 'right',
-                                fontWeight: 600,
-                                fontSize: '12px',
-                                color: 'var(--fg)',
-                              }}
-                            >
-                              {run.score.toFixed(1)}
-                              {run.unit ? run.unit : '%'}
-                            </span>
-                          </div>
+                  {/* NEM-04: Epoch Capabilities Index (ECI) summary block */}
+                  {data.epoch.eci ? (
+                    <div className="kpi-grid">
+                      <div className="card" style={{ padding: '14px 16px' }}>
+                        <span className="kpi-label">Epoch Capabilities Index (ECI)</span>
+                        <div
+                          className="kpi-value"
+                          style={{ color: 'var(--accent)', marginTop: 4 }}
+                        >
+                          {data.epoch.eci.eci.toFixed(1)}
                         </div>
-                      );
-                    })}
-                  </div>
+                        <div style={{ marginTop: 6 }}>
+                          <TechTerm
+                            term="ECI"
+                            tip="Índice compuesto de capacidades generales de Epoch AI calibrado sobre evaluaciones estandarizadas."
+                            onOpenMethodology={() => setMethodologyModalOpen(true)}
+                          />{' '}
+                          <span
+                            className="mono"
+                            style={{ fontSize: '0.78rem', color: 'var(--sub)' }}
+                          >
+                            {data.epoch.eci.eciCiLow !== null && data.epoch.eci.eciCiHigh !== null
+                              ? `IC 95%: [${data.epoch.eci.eciCiLow.toFixed(1)} – ${data.epoch.eci.eciCiHigh.toFixed(1)}]`
+                              : 'Índice global Epoch AI'}
+                          </span>
+                        </div>
+                      </div>
 
-                  <div className="table-wrap">
-                    <table className="bf-table">
-                      <thead>
-                        <tr>
-                          <th>Benchmark</th>
-                          <th>Puntaje</th>
-                          <th>Incertidumbre (±stderr)</th>
-                          <th>Arnés</th>
-                          <th>Fecha corrida</th>
-                          <th>Cómputo / Tokens</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {data.epoch.runs.map((run, idx) => (
-                          <tr key={`${run.benchmarkId}-${idx}`}>
-                            <td style={{ fontWeight: 600 }}>{run.benchmarkName}</td>
-                            <td className="mono" style={{ fontWeight: 600, color: 'var(--accent)' }}>
-                              {run.score.toFixed(1)}
-                              {run.unit ? ` ${run.unit}` : ''}
-                            </td>
-                            <td className="mono">
-                              {run.stderr !== null ? `±${run.stderr.toFixed(2)}` : '—'}
-                            </td>
-                            <td>
-                              <code className="key-prefix-pill">{run.harness || 'Inspect'}</code>
-                            </td>
-                            <td className="mono" style={{ fontSize: '0.8rem' }}>
-                              {run.evaluatedAt ?? '—'}
-                            </td>
-                            <td className="mono" style={{ fontSize: '0.78rem', color: 'var(--sub)' }}>
-                              {run.trainingFlop ? `${run.trainingFlop} FLOP` : ''}
-                              {run.trainingFlop && run.tokensUsed ? ' · ' : ''}
-                              {typeof run.tokensUsed === 'number'
-                                ? `${run.tokensUsed.toLocaleString('es-ES')} tok`
-                                : !run.trainingFlop
-                                  ? '—'
-                                  : ''}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                      <div className="card" style={{ padding: '14px 16px' }}>
+                        <span className="kpi-label">Referencia Epoch AI</span>
+                        <div
+                          style={{
+                            fontWeight: 700,
+                            fontSize: '0.96rem',
+                            color: 'var(--fg)',
+                            marginTop: 6,
+                          }}
+                        >
+                          {data.epoch.eci.displayName || data.epoch.eci.model || modelName}
+                        </div>
+                        <span className="field-hint" style={{ marginTop: 6, display: 'block' }}>
+                          {data.epoch.eci.organization
+                            ? `Organización: ${data.epoch.eci.organization}`
+                            : 'Corridas internas verificadas'}
+                          {data.epoch.eci.date ? ` · Fecha: ${data.epoch.eci.date}` : ''}
+                        </span>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {data.epoch.runs.length > 0 ? (() => {
+                    const epochUnitScale = isEpochDatasetUnitScale(data.epoch.runs);
+                    return (
+                    <>
+                      {/* Vals AI style horizontal benchmark bars (normalized 0..1 -> 0..100%) */}
+                      <div className="dual-cards-grid">
+                        {data.epoch.runs.map((run, idx) => {
+                          const norm = normalizeEpochRunScore(run, epochUnitScale);
+                          const barPct = norm.pct > 0 ? Math.max(2, norm.pct) : 0;
+                          const col = tierColor(norm.pct);
+                          return (
+                            <div
+                              key={`vals-bar-${run.benchmarkId}-${idx}`}
+                              className="horiz-err-item"
+                            >
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  gap: 10,
+                                }}
+                              >
+                                <strong style={{ fontSize: '12.5px', color: 'var(--fg)' }}>
+                                  {run.benchmarkName}
+                                </strong>
+                                <span
+                                  className="meta-tag mono"
+                                  title="Arnés de evaluación reproducible de Epoch AI"
+                                >
+                                  Arnés: {run.harness || 'Inspect'}
+                                </span>
+                              </div>
+                              <span className="field-hint" style={{ fontSize: '11px' }}>
+                                Actualizado: {run.evaluatedAt ?? 'reciente'}
+                                {norm.stderrDisplay ? ` · ${norm.stderrDisplay} stderr` : ''}
+                              </span>
+                              <div
+                                style={{
+                                  display: 'grid',
+                                  gridTemplateColumns: '1fr 68px',
+                                  alignItems: 'center',
+                                  gap: 12,
+                                  marginTop: 4,
+                                }}
+                              >
+                                <div className="horiz-track">
+                                  <div
+                                    className="horiz-fill"
+                                    style={{ width: `${barPct}%`, background: col }}
+                                  />
+                                </div>
+                                <span
+                                  className="mono"
+                                  style={{
+                                    textAlign: 'right',
+                                    fontWeight: 600,
+                                    fontSize: '12px',
+                                    color: 'var(--fg)',
+                                  }}
+                                >
+                                  {norm.displayValue}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <div className="table-wrap">
+                        <table className="bf-table">
+                          <thead>
+                            <tr>
+                              <th>Benchmark</th>
+                              <th>Puntaje</th>
+                              <th>Incertidumbre (±stderr)</th>
+                              <th>Arnés</th>
+                              <th>Fecha corrida</th>
+                              <th>Cómputo / Tokens</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {data.epoch.runs.map((run, idx) => {
+                              const norm = normalizeEpochRunScore(run, epochUnitScale);
+                              return (
+                                <tr key={`${run.benchmarkId}-${idx}`}>
+                                  <td style={{ fontWeight: 600 }}>{run.benchmarkName}</td>
+                                  <td
+                                    className="mono"
+                                    style={{ fontWeight: 600, color: 'var(--accent)' }}
+                                  >
+                                    {norm.displayValue}
+                                  </td>
+                                  <td className="mono">{norm.stderrDisplay ?? '—'}</td>
+                                  <td>
+                                    <code className="key-prefix-pill">
+                                      {run.harness || 'Inspect'}
+                                    </code>
+                                  </td>
+                                  <td className="mono" style={{ fontSize: '0.8rem' }}>
+                                    {run.evaluatedAt ?? '—'}
+                                  </td>
+                                  <td
+                                    className="mono"
+                                    style={{ fontSize: '0.78rem', color: 'var(--sub)' }}
+                                  >
+                                    {run.trainingFlop ? `${run.trainingFlop} FLOP` : ''}
+                                    {run.trainingFlop && run.tokensUsed ? ' · ' : ''}
+                                    {typeof run.tokensUsed === 'number'
+                                      ? `${run.tokensUsed.toLocaleString('es-ES')} tok`
+                                      : !run.trainingFlop
+                                        ? '—'
+                                        : ''}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </>
+                    );
+                  })() : null}
                 </>
               )}
 
-              <footer className="bench-attribution-footer">
-                <BenchmarkSourceIcon source="epoch" size={15} />
-                <span>
-                  Fuente:{' '}
-                  <a href={data.epoch.sourceUrl} target="_blank" rel="noopener noreferrer">
-                    Epoch AI Benchmarking Hub
-                  </a>
-                </span>
-                <span>· Licencia: {data.epoch.license}</span>
-                <span>· Captura: {formatCapturedUtc(data.epoch.capturedAt)}</span>
-              </footer>
+              {(() => {
+                const epSourceHref = safeExternalHref(data.epoch.sourceUrl);
+                const epLicenseHref = resolveLicenseHref(data.epoch.license, data.epoch.licenseUrl);
+                const citation =
+                  data.epoch.attribution?.trim() ||
+                  'Epoch AI, «AI Benchmarking Hub» (epoch.ai/benchmarks)';
+                return (
+                  <footer className="bench-attribution-footer">
+                    <BenchmarkSourceIcon source="epoch" size={14} />
+                    <span>
+                      Fuente:{' '}
+                      {epSourceHref ? (
+                        <a href={epSourceHref} target="_blank" rel="noopener noreferrer">
+                          Epoch AI
+                        </a>
+                      ) : (
+                        <span>Epoch AI</span>
+                      )}
+                    </span>
+                    <span>· {citation}</span>
+                    {data.epoch.license ? (
+                      <span>
+                        · Licencia:{' '}
+                        {epLicenseHref ? (
+                          <a href={epLicenseHref} target="_blank" rel="noopener noreferrer">
+                            {data.epoch.license}
+                          </a>
+                        ) : (
+                          <span>{data.epoch.license}</span>
+                        )}
+                      </span>
+                    ) : null}
+                    <span>· Captura: {formatCapturedUtc(data.epoch.capturedAt)}</span>
+                  </footer>
+                );
+              })()}
             </div>
           ) : null}
 
@@ -1143,14 +1456,19 @@ export const ModelBenchmarksPanel: React.FC<ModelBenchmarksPanelProps> = ({
                   Índice compuesto multi-benchmark, calificación por letra y banda de ranking.
                 </span>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  <a
-                    href={data.opencharts.methodologyUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="btn btn-secondary btn-sm"
-                  >
-                    Metodología oficial OpenCharts ↗
-                  </a>
+                  {(() => {
+                    const safeMethHref = safeExternalHref(data.opencharts.methodologyUrl);
+                    return safeMethHref ? (
+                      <a
+                        href={safeMethHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="btn btn-secondary btn-sm"
+                      >
+                        Metodología oficial OpenCharts ↗
+                      </a>
+                    ) : null;
+                  })()}
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm"
@@ -1265,26 +1583,35 @@ export const ModelBenchmarksPanel: React.FC<ModelBenchmarksPanelProps> = ({
                 </>
               )}
 
-              <footer className="bench-attribution-footer">
-                <BenchmarkSourceIcon source="opencharts" size={15} />
-                <span>
-                  Fuente:{' '}
-                  <a href={data.opencharts.sourceUrl} target="_blank" rel="noopener noreferrer">
-                    OpenCharts
-                  </a>
-                </span>
-                <span>
-                  ·{' '}
-                  <a
-                    href={data.opencharts.methodologyUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    opencharts.com/benchmarks/methodology
-                  </a>
-                </span>
-                <span>· Captura: {formatCapturedUtc(data.opencharts.capturedAt)}</span>
-              </footer>
+              {(() => {
+                const ocSourceHref = safeExternalHref(data.opencharts.sourceUrl);
+                const ocMethHref = safeExternalHref(data.opencharts.methodologyUrl);
+                // LIC-04: OpenCharts is NOT CC BY 4.0 — direct source link only, never display CC BY 4.0 label
+                return (
+                  <footer className="bench-attribution-footer">
+                    <BenchmarkSourceIcon source="opencharts" size={15} />
+                    <span>
+                      Fuente:{' '}
+                      {ocSourceHref ? (
+                        <a href={ocSourceHref} target="_blank" rel="noopener noreferrer">
+                          OpenCharts
+                        </a>
+                      ) : (
+                        <span>OpenCharts</span>
+                      )}
+                    </span>
+                    {ocMethHref ? (
+                      <span>
+                        ·{' '}
+                        <a href={ocMethHref} target="_blank" rel="noopener noreferrer">
+                          opencharts.com/benchmarks/methodology
+                        </a>
+                      </span>
+                    ) : null}
+                    <span>· Captura: {formatCapturedUtc(data.opencharts.capturedAt)}</span>
+                  </footer>
+                );
+              })()}
             </div>
           ) : null}
         </>

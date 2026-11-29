@@ -14,9 +14,12 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({ onBackupRestored }) => {
   const [includeNodes, setIncludeNodes] = useState(true);
   const [exportPassword, setExportPassword] = useState('');
   const [exportConfirm, setExportConfirm] = useState('');
+  const [adminPassword, setAdminPassword] = useState('');
   const [exporting, setExporting] = useState(false);
   const [exportMessage, setExportMessage] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
+
+  const requiresAdminReauth = includeProviderKeys || includeNodes;
 
   // HU-25b Import State
   const [importFile, setImportFile] = useState<File | null>(null);
@@ -50,10 +53,18 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({ onBackupRestored }) => {
       return;
     }
 
+    if (requiresAdminReauth && adminPassword.trim().length === 0) {
+      setExportError(
+        'Por seguridad, ingresa tu contraseña actual de administrador para exportar claves o credenciales cifradas.'
+      );
+      return;
+    }
+
     setExporting(true);
     try {
       const blob = await api.exportBackup({
         password: exportPassword,
+        ...(requiresAdminReauth ? { adminPassword } : {}),
         includeProvidersAndConfig,
         includeProviderKeys,
         includeUsersAndQuotas,
@@ -73,6 +84,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({ onBackupRestored }) => {
 
       setExportPassword('');
       setExportConfirm('');
+      setAdminPassword('');
       setExportMessage(`Respaldo cifrado «${filename}» descargado correctamente.`);
     } catch (err) {
       setExportError(
@@ -151,6 +163,24 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({ onBackupRestored }) => {
           </p>
         </div>
       </header>
+
+      <div
+        className="alert"
+        role="note"
+        style={{
+          background: 'var(--surface-2)',
+          border: '1px solid var(--line)',
+          color: 'var(--sub)',
+        }}
+      >
+        <span>
+          <strong style={{ color: 'var(--fg)' }}>Privacidad del Playground:</strong> el historial de
+          conversaciones del Playground está cifrado de forma privada por cuenta y{' '}
+          <strong style={{ color: 'var(--fg)' }}>no se incluye en los respaldos</strong>{' '}
+          <code className="mono">.bifrost.enc</code>. Al restaurar un respaldo se recargará todo el
+          estado del panel automáticamente.
+        </span>
+      </div>
 
       <div className="dual-cards-grid">
         {/* HU-25 Card 1: Export Encrypted Backup */}
@@ -261,6 +291,25 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({ onBackupRestored }) => {
                 disabled={exporting}
               />
             </div>
+
+            {requiresAdminReauth ? (
+              <div className="field">
+                <label htmlFor="export-admin-pass" className="field-label">
+                  Contraseña actual de administrador (reautenticación)
+                  <InfoTip text="Requerida al exportar claves de proveedores o tokens de nodos para confirmar tu identidad antes de emitir secretos cifrados." />
+                </label>
+                <input
+                  id="export-admin-pass"
+                  type="password"
+                  autoComplete="current-password"
+                  className="input"
+                  placeholder="Tu contraseña de sesión de administrador"
+                  value={adminPassword}
+                  onChange={(e) => setAdminPassword(e.target.value)}
+                  disabled={exporting}
+                />
+              </div>
+            ) : null}
 
             <button type="submit" className="btn btn-primary" disabled={exporting}>
               {exporting ? 'Cifrando y empaquetando…' : 'Descargar respaldo .bifrost.enc'}

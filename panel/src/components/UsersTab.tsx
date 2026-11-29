@@ -26,7 +26,7 @@ export const UsersTab: React.FC = () => {
   const [loading, setLoading] = useState(true);
 
   // Create Invitation Form State (HU-04)
-  const [inviteDailyLimit, setInviteDailyLimit] = useState(50000);
+  const [inviteDailyLimitInput, setInviteDailyLimitInput] = useState('50000');
   const [inviteResetMode, setInviteResetMode] = useState<QuotaResetMode>('utc_midnight');
   const [inviteWildcardAll, setInviteWildcardAll] = useState(true);
   const [inviteSelectedModels, setInviteSelectedModels] = useState<string[]>([]);
@@ -36,8 +36,9 @@ export const UsersTab: React.FC = () => {
   const [createdInvite, setCreatedInvite] = useState<CreateInvitationResult | null>(null);
   const [copiedInviteUrl, setCopiedInviteUrl] = useState(false);
 
-  // Edit Guest User Modal State (HU-05)
+  // Edit Guest User Modal State (HU-05, LOG-13)
   const [editingUser, setEditingUser] = useState<ManagedUserItem | null>(null);
+  const [editUnlimited, setEditUnlimited] = useState(false);
   const [editLimitInput, setEditLimitInput] = useState('');
   const [editResetMode, setEditResetMode] = useState<QuotaResetMode>('utc_midnight');
   const [editWildcardAll, setEditWildcardAll] = useState(true);
@@ -59,12 +60,20 @@ export const UsersTab: React.FC = () => {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [editModalError, setEditModalError] = useState<string | null>(null);
   const [deleteModalError, setDeleteModalError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const loadReqIdRef = useRef(0);
+  const lastRefreshAtRef = useRef(0);
+
+  useEffect(() => {
+    setEditModalError(null);
+  }, [editingUser]);
+
+  useEffect(() => {
+    setDeleteModalError(null);
+  }, [userToDelete]);
 
   useEffect(() => {
     if (!editingUser && !userToDelete) return;
-    setEditModalError(null);
-    setDeleteModalError(null);
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (editingUser && !savingEdit) setEditingUser(null);
@@ -74,9 +83,14 @@ export const UsersTab: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [editingUser, userToDelete, savingEdit, deletingUser]);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (silent = false) => {
     const reqId = ++loadReqIdRef.current;
-    setLoading(true);
+    lastRefreshAtRef.current = Date.now();
+    if (silent) {
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
     const [usersRes, invRes, modelsRes] = await Promise.allSettled([
       api.getUsers(),
       api.getInvitations(),
@@ -90,10 +104,26 @@ export const UsersTab: React.FC = () => {
       setModels(modelsRes.value.filter((m) => m.active !== false));
     }
     setLoading(false);
+    setRefreshing(false);
   }, []);
 
   useEffect(() => {
-    void loadData();
+    void loadData(false);
+  }, [loadData]);
+
+  // UI-16: Auto-refresh users & invitations counters when window regains focus
+  useEffect(() => {
+    const maybeRefreshOnFocus = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (Date.now() - lastRefreshAtRef.current < 3000) return;
+      void loadData(true);
+    };
+    window.addEventListener('focus', maybeRefreshOnFocus);
+    document.addEventListener('visibilitychange', maybeRefreshOnFocus);
+    return () => {
+      window.removeEventListener('focus', maybeRefreshOnFocus);
+      document.removeEventListener('visibilitychange', maybeRefreshOnFocus);
+    };
   }, [loadData]);
 
   function toggleModelInArray(list: string[], fullId: string): string[] {
@@ -105,8 +135,17 @@ export const UsersTab: React.FC = () => {
     setErrorBanner(null);
     setBanner(null);
 
-    if (!Number.isFinite(inviteDailyLimit) || inviteDailyLimit <= 0) {
-      setErrorBanner('Define una cuota diaria positiva en tokens para el invitado.');
+    const parsedInviteLimit = Number(inviteDailyLimitInput.trim());
+    if (
+      inviteDailyLimitInput.trim().length === 0 ||
+      !Number.isFinite(parsedInviteLimit) ||
+      !Number.isInteger(parsedInviteLimit) ||
+      parsedInviteLimit < 1 ||
+      parsedInviteLimit > 1_000_000_000
+    ) {
+      setErrorBanner(
+        'Define una cuota diaria entera entre 1 y 1.000.000.000 tokens para el invitado.'
+      );
       return;
     }
 
@@ -121,7 +160,7 @@ export const UsersTab: React.FC = () => {
     setCreatingInvite(true);
     try {
       const res = await api.createInvitation({
-        dailyTokenLimit: Math.floor(inviteDailyLimit),
+        dailyTokenLimit: Math.floor(parsedInviteLimit),
         quotaResetMode: inviteResetMode,
         enforceStrictQuota: inviteEnforceStrict,
         allowedModels,
@@ -149,7 +188,9 @@ export const UsersTab: React.FC = () => {
 
   function openEditModal(u: ManagedUserItem) {
     setEditingUser(u);
-    setEditLimitInput(u.dailyTokenLimit !== null ? String(u.dailyTokenLimit) : '50000');
+    const isUnlimited = u.dailyTokenLimit === null || u.dailyTokenLimit <= 0;
+    setEditUnlimited(isUnlimited);
+    setEditLimitInput(u.dailyTokenLimit !== null && u.dailyTokenLimit > 0 ? String(u.dailyTokenLimit) : '50000');
     setEditResetMode(u.quotaResetMode);
     setEditEnforceStrict(Boolean(u.enforceStrictQuota));
     setEditModelSearch('');
@@ -180,10 +221,21 @@ export const UsersTab: React.FC = () => {
     setEditModalError(null);
     setErrorBanner(null);
 
-    const parsedLimit = Number(editLimitInput.trim());
-    if (!Number.isFinite(parsedLimit) || parsedLimit <= 0) {
-      setEditModalError('La cuota diaria del invitado debe ser mayor a 0 tokens.');
-      return;
+    let nextDailyLimit: number | null = null;
+    if (!editUnlimited) {
+      const parsedLimit = Number(editLimitInput.trim());
+      if (
+        !Number.isFinite(parsedLimit) ||
+        !Number.isInteger(parsedLimit) ||
+        parsedLimit < 1 ||
+        parsedLimit > 1_000_000_000
+      ) {
+        setEditModalError(
+          'La cuota diaria del invitado debe ser un número entero entre 1 y 1.000.000.000 tokens (o marca «Cuota ilimitada»).'
+        );
+        return;
+      }
+      nextDailyLimit = Math.floor(parsedLimit);
     }
 
     const allowedModels = editWildcardAll ? ['*'] : editSelectedModels;
@@ -195,9 +247,9 @@ export const UsersTab: React.FC = () => {
     setSavingEdit(true);
     try {
       await api.updateUserQuotaAndModels(editingUser.id, {
-        dailyTokenLimit: Math.floor(parsedLimit),
+        dailyTokenLimit: nextDailyLimit,
         quotaResetMode: editResetMode,
-        enforceStrictQuota: editEnforceStrict,
+        enforceStrictQuota: editUnlimited ? false : editEnforceStrict,
         allowedModels,
       });
       const updatedName = editingUser.username;
@@ -256,6 +308,14 @@ export const UsersTab: React.FC = () => {
             cuotas diarias en UTC y modelos permitidos por invitado.
           </p>
         </div>
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          disabled={loading || refreshing}
+          onClick={() => void loadData(true)}
+        >
+          {loading || refreshing ? 'Actualizando…' : 'Actualizar consumo'}
+        </button>
       </header>
 
       {banner ? (
@@ -337,11 +397,12 @@ export const UsersTab: React.FC = () => {
               <input
                 id="inv-daily-limit"
                 type="number"
-                min={100}
-                step={100}
+                min={1}
+                max={1000000000}
+                step={1}
                 className="input mono"
-                value={inviteDailyLimit}
-                onChange={(e) => setInviteDailyLimit(Number(e.target.value))}
+                value={inviteDailyLimitInput}
+                onChange={(e) => setInviteDailyLimitInput(e.target.value)}
                 disabled={creatingInvite}
               />
             </div>
@@ -462,15 +523,15 @@ export const UsersTab: React.FC = () => {
           <p className="field-hint">No se encontraron usuarios registrados.</p>
         ) : (
           <div className="table-wrap">
-            <table className="bf-table">
+            <table className="bf-table compact">
               <thead>
                 <tr>
                   <th>Usuario</th>
                   <th>Rol</th>
                   <th>Consumo hoy / Cuota</th>
-                  <th>Histórico acumulado</th>
+                  <th>Histórico</th>
                   <th>Reinicio</th>
-                  <th>Modelos asignados</th>
+                  <th>Modelos</th>
                   <th>Creado</th>
                   <th style={{ textAlign: 'right' }}>Acciones</th>
                 </tr>
@@ -498,14 +559,16 @@ export const UsersTab: React.FC = () => {
                         </span>
                       </td>
                       <td className="mono" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 165 }}>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 140 }}>
                           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                             <span>
                               {hasLimit && u.dailyTokenLimit
                                 ? `${usedToday.toLocaleString('es-ES')} / ${u.dailyTokenLimit.toLocaleString('es-ES')} tok`
-                                : `${usedToday.toLocaleString('es-ES')} tok · Sin límite`}
+                                : `${usedToday.toLocaleString('es-ES')} tok`}
                             </span>
-                            {!isAdminRow ? (
+                            {!hasLimit ? (
+                              <span className="meta-tag verified">Ilimitada</span>
+                            ) : !isAdminRow ? (
                               u.enforceStrictQuota ? (
                                 <span className="status-badge rate_limited">Estricta</span>
                               ) : (
@@ -566,9 +629,10 @@ export const UsersTab: React.FC = () => {
                             <button
                               type="button"
                               className="btn btn-secondary btn-sm"
+                              title="Editar cuota y modelos permitidos"
                               onClick={() => openEditModal(u)}
                             >
-                              Editar cuota / modelos
+                              Editar
                             </button>
                             <button
                               type="button"
@@ -598,7 +662,7 @@ export const UsersTab: React.FC = () => {
             </h2>
           </div>
           <div className="table-wrap">
-            <table className="bf-table">
+            <table className="bf-table compact">
               <thead>
                 <tr>
                   <th>ID</th>
@@ -699,18 +763,37 @@ export const UsersTab: React.FC = () => {
 
             <form onSubmit={handleSaveUserEdit} className="form-stack">
               <div className="field">
-                <label htmlFor="edit-user-limit" className="field-label">
-                  Cuota diaria de tokens
+                <label className="checkbox-row" style={{ marginBottom: 4 }}>
+                  <input
+                    type="checkbox"
+                    checked={editUnlimited}
+                    onChange={(e) => setEditUnlimited(e.target.checked)}
+                    disabled={savingEdit}
+                  />
+                  <span>Cuota ilimitada (sin límite diario de tokens)</span>
                 </label>
-                <input
-                  id="edit-user-limit"
-                  type="number"
-                  min={1}
-                  className="input mono"
-                  value={editLimitInput}
-                  onChange={(e) => setEditLimitInput(e.target.value)}
-                  disabled={savingEdit}
-                />
+                {!editUnlimited ? (
+                  <>
+                    <label htmlFor="edit-user-limit" className="field-label">
+                      Cuota diaria de tokens
+                    </label>
+                    <input
+                      id="edit-user-limit"
+                      type="number"
+                      min={1}
+                      max={1000000000}
+                      className="input mono"
+                      value={editLimitInput}
+                      onChange={(e) => setEditLimitInput(e.target.value)}
+                      disabled={savingEdit}
+                    />
+                  </>
+                ) : (
+                  <span className="field-hint">
+                    Este invitado no tendrá límite diario propio (<code className="mono">null</code>
+                    ), sujeto únicamente a la cuota disponible de los proveedores.
+                  </span>
+                )}
               </div>
 
               <div className="field">
@@ -729,15 +812,18 @@ export const UsersTab: React.FC = () => {
                 </select>
               </div>
 
-              <div className="field">
+              <div className="field" style={editUnlimited ? { opacity: 0.55 } : undefined}>
                 <label className="checkbox-row">
                   <input
                     type="checkbox"
-                    checked={editEnforceStrict}
+                    checked={!editUnlimited && editEnforceStrict}
                     onChange={(e) => setEditEnforceStrict(e.target.checked)}
-                    disabled={savingEdit}
+                    disabled={savingEdit || editUnlimited}
                   />
-                  <span>Cuota estricta (sin margen extra al agotar límite)</span>
+                  <span>
+                    Cuota estricta (sin margen extra al agotar límite
+                    {editUnlimited ? ' · no aplica en cuota ilimitada' : ''})
+                  </span>
                 </label>
               </div>
 

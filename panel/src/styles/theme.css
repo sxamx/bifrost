@@ -578,7 +578,7 @@ button,
   min-height: 100dvh;
   width: 100%;
   display: grid;
-  grid-template-rows: 52px 1fr;
+  grid-template-rows: auto 1fr;
   grid-template-columns: 228px minmax(0, 1fr);
 }
 
@@ -587,13 +587,15 @@ button,
   position: sticky;
   top: 0;
   z-index: 40;
-  height: 52px;
+  min-height: calc(52px + env(safe-area-inset-top));
+  height: auto;
   background: var(--panel);
   border-bottom: 1px solid var(--line);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 20px;
+  padding: env(safe-area-inset-top) max(20px, env(safe-area-inset-right)) 0
+    max(20px, env(safe-area-inset-left));
   gap: 12px;
 }
 
@@ -1125,9 +1127,10 @@ button,
 
 .kpi-footnote {
   font-size: 11.5px;
+  line-height: 1.35;
   color: var(--fg-3);
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
   flex-wrap: nowrap;
   font-variant-numeric: tabular-nums;
@@ -1136,12 +1139,13 @@ button,
 
 .kpi-footnote .status-dot {
   flex-shrink: 0;
+  margin-top: 4px;
 }
 
 .kpi-footnote > span:last-child {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: break-word;
+  white-space: normal;
+  min-width: 0;
 }
 
 .status-dot {
@@ -1694,6 +1698,31 @@ select.input {
 
 .bf-table tbody tr:hover {
   background: var(--surface-hover);
+}
+
+/* UI-11..14: Compact table density & consistent keyboard focus-visible rings */
+.bf-table.compact th {
+  padding: 6px 7px;
+  font-size: 10.5px;
+}
+
+.bf-table.compact td {
+  padding: 6px 7px;
+  font-size: 11.5px;
+}
+
+.btn:focus-visible,
+.subnav-btn:focus-visible,
+.pill-tab:focus-visible,
+.nav-tab:focus-visible,
+.mobile-bottom-btn:focus-visible,
+.mobile-nav-item:focus-visible,
+.palette-dot-btn:focus-visible,
+.cmd-k-trigger:focus-visible,
+.provider-rail-item:focus-visible,
+.bench-rank-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .key-prefix-pill {
@@ -3147,34 +3176,68 @@ select.input {
   outline: none;
 }
 
-.term-chip .term-popup {
-  position: absolute;
-  bottom: calc(100% + 8px);
-  left: 50%;
-  transform: translateX(-50%);
+.term-popup-portal {
+  position: fixed;
+  transform: translate(-50%, -100%);
   width: max-content;
-  max-width: min(260px, calc(100vw - 32px));
+  max-width: min(264px, calc(100vw - 24px));
   white-space: normal;
+  word-break: break-word;
+  text-align: left;
   padding: 8px 11px;
   border-radius: 8px;
   background: var(--tooltip-bg);
   color: var(--tooltip-fg);
   border: 1px solid var(--tooltip-line);
+  font-family: var(--font-sans);
   font-weight: 400;
   font-size: 11.5px;
   line-height: 1.45;
   box-shadow: var(--shadow-float);
-  opacity: 0;
-  visibility: hidden;
   pointer-events: none;
-  transition: opacity 0.14s ease, visibility 0.14s ease;
-  z-index: 60;
+  z-index: 210;
 }
 
-.term-chip:hover .term-popup,
-.term-chip:focus-visible .term-popup {
-  opacity: 1;
-  visibility: visible;
+.term-popup-portal.below {
+  transform: translate(-50%, 0);
+}
+
+.cal-semaphore-strip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.cal-semaphore-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg-2);
+}
+
+.cal-semaphore-pill.green {
+  border-color: rgba(16, 185, 129, 0.35);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.cal-semaphore-pill.red {
+  border-color: rgba(244, 63, 94, 0.35);
+  background: var(--err-soft);
+  color: var(--err);
+}
+
+.cal-semaphore-pill.neutral {
+  border-color: var(--line);
+  background: var(--surface-2);
+  color: var(--sub);
 }
 
 .bench-rank-list {
@@ -3216,10 +3279,10 @@ select.input {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
   text-align: center;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sub);
 }
 
@@ -3492,10 +3555,18 @@ select.input {
   }
 
   .topbar {
-    padding: 0 12px;
-    padding-top: env(safe-area-inset-top);
-    height: calc(52px + env(safe-area-inset-top));
-    gap: 10px;
+    padding: env(safe-area-inset-top) max(12px, env(safe-area-inset-right)) 0
+      max(12px, env(safe-area-inset-left));
+    min-height: calc(52px + env(safe-area-inset-top));
+    height: auto;
+    gap: 8px;
+    max-width: 100%;
+    overflow: hidden;
+  }
+
+  .topbar-left {
+    flex-shrink: 0;
+    min-width: 0;
   }
 
   .brand-subtitle,
@@ -3544,24 +3615,38 @@ select.input {
 
   .subnav-bar,
   .pill-tabs {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
+    flex-wrap: wrap;
+    overflow-x: visible;
     max-width: 100%;
-  }
-  .subnav-bar::-webkit-scrollbar,
-  .pill-tabs::-webkit-scrollbar {
-    display: none;
+    width: 100%;
+    box-sizing: border-box;
+    gap: 4px;
   }
   .subnav-btn,
   .pill-tab {
     white-space: nowrap;
-    flex-shrink: 0;
+    flex: 1 1 auto;
+    justify-content: center;
+    padding: 5px 10px;
+    font-size: 11.5px;
     min-height: 34px;
   }
 
-  /* Responsive card-like table rows on narrow phones */
+  /* Responsive card-like table rows on narrow phones (UI-09) */
+  .page-header,
+  .card-header,
+  .card,
+  .quota-hero-card,
+  .provider-card,
+  .marketplace-card,
+  .model-catalog-card,
+  .compare-col-card,
+  .reveal-key-row,
+  .snippet-box {
+    min-width: 0;
+    max-width: 100%;
+  }
+
   .bf-table th,
   .bf-table td {
     padding: 8px 8px;
@@ -3569,22 +3654,29 @@ select.input {
   }
   .table-wrap {
     position: relative;
+    max-width: 100%;
     -webkit-overflow-scrolling: touch;
   }
 
   .topbar-right {
-    flex: 1;
+    flex: 1 1 auto;
     justify-content: flex-end;
     min-width: 0;
+    overflow: hidden;
   }
 
   .cmd-k-trigger {
-    flex: 1;
-    max-width: 260px;
+    flex: 0 1 220px;
+    max-width: 100%;
     min-width: 0;
     height: 34px;
-    padding: 0 12px;
+    padding: 0 10px;
     justify-content: flex-start;
+  }
+
+  .cmd-k-left {
+    min-width: 0;
+    overflow: hidden;
   }
 
   .cmd-k-text {
@@ -3595,8 +3687,11 @@ select.input {
   }
 
   .main-container {
-    padding: 16px 12px calc(76px + env(safe-area-inset-bottom));
+    padding: 16px max(12px, env(safe-area-inset-right)) calc(76px + env(safe-area-inset-bottom))
+      max(12px, env(safe-area-inset-left));
     gap: 14px;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .page-title {

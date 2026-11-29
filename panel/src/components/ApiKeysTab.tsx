@@ -118,8 +118,11 @@ export const ApiKeysTab: React.FC<ApiKeysTabProps> = ({
   const [revokeModalError, setRevokeModalError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!confirmRevokeTarget) return;
     setRevokeModalError(null);
+  }, [confirmRevokeTarget]);
+
+  useEffect(() => {
+    if (!confirmRevokeTarget) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !revokingId) {
         setConfirmRevokeTarget(null);

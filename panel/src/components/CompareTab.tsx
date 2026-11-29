@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { api } from '../api';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { api, ApiError } from '../api';
 import { copyTextToClipboard } from '../clipboard';
 import type { ModelSpeedEntry, ProviderModelItem } from '../types';
 import { InfoTip } from './InfoTip';
@@ -27,9 +27,11 @@ export const CompareTab: React.FC<CompareTabProps> = ({ onOpenModel }) => {
   const [models, setModels] = useState<ProviderModelItem[]>([]);
   const [speedByModel, setSpeedByModel] = useState<Record<string, ModelSpeedEntry>>({});
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const [selectedIds, setSelectedIds] = useState<string[]>(() => readStoredCompareIds());
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const reqIdRef = useRef(0);
 
   useEffect(() => {
     try {
@@ -43,46 +45,55 @@ export const CompareTab: React.FC<CompareTabProps> = ({ onOpenModel }) => {
     }
   }, [selectedIds]);
 
-  useEffect(() => {
-    let cancelled = false;
+  const loadComparisonData = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     setLoading(true);
+    setLoadError(null);
 
-    Promise.allSettled([api.getModels(), api.getMetricsSpeed()])
-      .then(([modelsRes, speedRes]) => {
-        if (cancelled) return;
+    const [modelsRes, speedRes] = await Promise.allSettled([
+      api.getModels(),
+      api.getMetricsSpeed(),
+    ]);
+    if (reqId !== reqIdRef.current) return;
 
-        const list =
-          modelsRes.status === 'fulfilled'
-            ? modelsRes.value.filter((m) => m.active !== false && !m.disabledByAdmin)
-            : [];
-        setModels(list);
+    if (modelsRes.status === 'fulfilled') {
+      const list = modelsRes.value.filter((m) => m.active !== false && !m.disabledByAdmin);
+      setModels(list);
 
-        // Start with 1 model selected by default if models exist (HU-21)
-        if (list.length > 0) {
-          setSelectedIds((prev) => {
-            const validPrev = prev.filter((id) => list.some((m) => m.fullId === id));
-            return validPrev.length > 0 ? validPrev.slice(0, 3) : [list[0].fullId];
-          });
-        } else {
-          setSelectedIds([]);
-        }
+      // Preserve user selection whenever possible; only initialize when list has items and no valid selection exists
+      if (list.length > 0) {
+        setSelectedIds((prev) => {
+          const validPrev = prev.filter((id) => list.some((m) => m.fullId === id));
+          return validPrev.length > 0 ? validPrev.slice(0, 3) : [list[0].fullId];
+        });
+      }
+    } else {
+      // UI-04: Never clear the user's current model selection when a fetch/reload fails
+      const reason = modelsRes.reason;
+      setLoadError(
+        reason instanceof ApiError
+          ? reason.message
+          : 'No se pudo actualizar el catálogo de modelos. Se conservó tu selección actual.'
+      );
+    }
 
-        if (speedRes.status === 'fulfilled') {
-          const map: Record<string, ModelSpeedEntry> = {};
-          for (const item of speedRes.value.models) {
-            map[item.modelFullId] = item;
-          }
-          setSpeedByModel(map);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+    if (speedRes.status === 'fulfilled') {
+      const map: Record<string, ModelSpeedEntry> = {};
+      for (const item of speedRes.value.models) {
+        map[item.modelFullId] = item;
+      }
+      setSpeedByModel(map);
+    }
 
-    return () => {
-      cancelled = true;
-    };
+    setLoading(false);
   }, []);
+
+  useEffect(() => {
+    void loadComparisonData();
+    return () => {
+      reqIdRef.current += 1;
+    };
+  }, [loadComparisonData]);
 
   const availableToAdd = useMemo(
     () => models.filter((m) => !selectedIds.includes(m.fullId)),
@@ -127,29 +138,60 @@ export const CompareTab: React.FC<CompareTabProps> = ({ onOpenModel }) => {
           </p>
         </div>
 
-        {models.length > 0 && selectedIds.length < 3 ? (
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
           <button
             type="button"
-            className="btn btn-primary"
-            onClick={handleAddColumn}
-            disabled={availableToAdd.length === 0}
+            className="btn btn-secondary btn-sm"
+            onClick={() => void loadComparisonData()}
+            disabled={loading}
           >
-            + Agregar modelo ({selectedIds.length}/3)
+            {loading ? 'Actualizando…' : 'Actualizar'}
           </button>
-        ) : null}
+          {models.length > 0 && selectedIds.length < 3 ? (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleAddColumn}
+              disabled={availableToAdd.length === 0}
+            >
+              + Agregar modelo ({selectedIds.length}/3)
+            </button>
+          ) : null}
+        </div>
       </header>
 
-      {loading ? (
+      {loadError ? (
+        <div className="alert alert-warning" role="alert">
+          <div style={{ flex: 1 }}>
+            <span>{loadError}</span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => void loadComparisonData()}
+            disabled={loading}
+          >
+            Reintentar
+          </button>
+        </div>
+      ) : null}
+
+      {loading && models.length === 0 ? (
         <section className="card">
           <p className="field-hint">Cargando catálogo de modelos permitidos…</p>
         </section>
       ) : models.length === 0 ? (
         <section className="card">
           <div className="empty-state">
-            <h2 className="card-title">Sin modelos activos para comparar</h2>
+            <h2 className="card-title">
+              {loadError
+                ? 'No se pudo cargar el catálogo de modelos'
+                : 'Sin modelos activos para comparar'}
+            </h2>
             <p className="field-hint" style={{ maxWidth: 480 }}>
-              Una vez que se detecten modelos en los proveedores conectados (y estén habilitados
-              para tu cuenta), podrás comparar hasta 3 modelos en paralelo aquí.
+              {loadError && selectedIds.length > 0
+                ? `Tu selección actual (${selectedIds.join(', ')}) se mantiene guardada. Pulsa «Reintentar» cuando el servicio responda.`
+                : 'Una vez que se detecten modelos en los proveedores conectados (y estén habilitados para tu cuenta), podrás comparar hasta 3 modelos en paralelo aquí.'}
             </p>
           </div>
         </section>
@@ -332,21 +374,37 @@ export const CompareTab: React.FC<CompareTabProps> = ({ onOpenModel }) => {
                       <InfoTip text="Mediana real de Time to First Token registrada por tu propio router." />
                     </span>
                     <strong className="mono">
-                      {speed && speed.sampleCount > 0
-                        ? `${Math.round(speed.ttftMs.p50).toLocaleString('es-ES')} ms`
-                        : 'Sin tráfico aún'}
+                      {(() => {
+                        const ttftP50 =
+                          speed && speed.sampleCount > 0
+                            ? speed.rawTtftMs !== undefined
+                              ? speed.rawTtftMs.p50
+                              : speed.ttftMs.p50
+                            : null;
+                        return ttftP50 !== null
+                          ? `${Math.round(ttftP50).toLocaleString('es-ES')} ms`
+                          : '—';
+                      })()}
                     </strong>
                   </div>
 
                   <div className="compare-spec-row">
                     <span className="compare-spec-label">Velocidad (P50)</span>
                     <strong className="mono" style={{ color: 'var(--accent)' }}>
-                      {speed && speed.sampleCount > 0
-                        ? `${speed.tokensPerSec.p50.toLocaleString('es-ES', {
-                            minimumFractionDigits: 1,
-                            maximumFractionDigits: 1,
-                          })} tok/s`
-                        : 'Sin tráfico aún'}
+                      {(() => {
+                        const tpsP50 =
+                          speed && speed.sampleCount > 0
+                            ? speed.rawTokensPerSec !== undefined
+                              ? speed.rawTokensPerSec.p50
+                              : speed.tokensPerSec.p50
+                            : null;
+                        return tpsP50 !== null
+                          ? `${tpsP50.toLocaleString('es-ES', {
+                              minimumFractionDigits: 1,
+                              maximumFractionDigits: 1,
+                            })} tok/s`
+                          : '—';
+                      })()}
                     </strong>
                   </div>
                 </div>

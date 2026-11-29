@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { api } from '../api';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { api, ApiError } from '../api';
 import type {
   ActivityGroupBy,
   ActivityMetricsData,
@@ -10,7 +10,12 @@ import type {
   ModelSpeedEntry,
   ProviderRateLimitWindow,
   ProviderReliabilityEntry,
+  QuotaCalibrationGranularity,
+  QuotaCalibrationRange,
+  QuotaCalibrationReport,
+  QuotaCalibrationStatus,
   QuotaConfidence,
+  QuotaUnit,
   SpeedMetricsData,
   UptimeDayCell,
 } from '../types';
@@ -64,11 +69,47 @@ function formatLatencyAxis(ms: number): string {
   return `${Math.round(ms)}ms`;
 }
 
-function formatLatencyValue(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return '0 ms';
+function formatLatencyValue(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
+  if (ms < 0) return '—';
   if (ms >= 60_000) return `${(ms / 60_000).toFixed(1)} min`;
   if (ms >= 10_000) return `${(ms / 1_000).toFixed(1)} s`;
   return `${Math.round(ms).toLocaleString('es-ES')} ms`;
+}
+
+function getBucketPercentile(
+  b: LatencyBucketPoint,
+  key: keyof Pick<LatencyBucketPoint, 'p50' | 'p75' | 'p90' | 'p95' | 'p99'>
+): number | null {
+  if (b.hasData === false) return null;
+  if (b.rawPercentiles !== undefined) {
+    const val = b.rawPercentiles[key];
+    return typeof val === 'number' && Number.isFinite(val) ? val : null;
+  }
+  return typeof b[key] === 'number' && Number.isFinite(b[key]) ? b[key] : null;
+}
+
+function getModelSpeedPercentile(
+  entry: ModelSpeedEntry,
+  metric: 'ttft' | 'tps',
+  key: keyof Pick<LatencyBucketPoint, 'p50' | 'p75' | 'p90' | 'p95' | 'p99'>
+): number | null {
+  if (metric === 'ttft') {
+    if (entry.rawTtftMs !== undefined) {
+      const v = entry.rawTtftMs[key];
+      return typeof v === 'number' && Number.isFinite(v) ? v : null;
+    }
+    return typeof entry.ttftMs[key] === 'number' && Number.isFinite(entry.ttftMs[key])
+      ? entry.ttftMs[key]
+      : null;
+  }
+  if (entry.rawTokensPerSec !== undefined) {
+    const v = entry.rawTokensPerSec[key];
+    return typeof v === 'number' && Number.isFinite(v) ? v : null;
+  }
+  return typeof entry.tokensPerSec[key] === 'number' && Number.isFinite(entry.tokensPerSec[key])
+    ? entry.tokensPerSec[key]
+    : null;
 }
 
 function classifyUptimeBar(uptimePct: number | null): 'notraffic' | 'ok' | 'partial' | 'err' {
@@ -92,7 +133,10 @@ function errorBarColor(ratePct: number): string {
 
 function buildSmoothSvgPath(xs: number[], ys: number[]): string {
   if (xs.length === 0) return '';
-  if (xs.length === 1) return `M ${xs[0].toFixed(1)},${ys[0].toFixed(1)}`;
+  if (xs.length === 1) {
+    const pt = `${xs[0].toFixed(1)},${ys[0].toFixed(1)}`;
+    return `M ${pt} L ${pt}`;
+  }
   let d = `M ${xs[0].toFixed(1)},${ys[0].toFixed(1)}`;
   for (let i = 0; i < xs.length - 1; i++) {
     const cx = ((xs[i] + xs[i + 1]) / 2).toFixed(1);
@@ -113,6 +157,32 @@ function formatQuotaConfidence(c?: QuotaConfidence | null): string {
   if (c === 'header_exact') return 'Exacto por cabecera';
   if (c === 'inferred') return 'Inferido por 429';
   return 'Configurado';
+}
+
+function formatCalibrationUnitShort(unit: QuotaUnit): string {
+  if (unit === 'requests') return 'pet.';
+  if (unit === 'tokens') return 'tok';
+  return '';
+}
+
+function formatCalibrationMetricVal(val: number | null, unit: QuotaUnit): string {
+  if (val === null || !Number.isFinite(val)) return '—';
+  const suffix = formatCalibrationUnitShort(unit);
+  return suffix ? `${val.toLocaleString('es-ES')} ${suffix}` : val.toLocaleString('es-ES');
+}
+
+function calibrationStatusMeta(status: QuotaCalibrationStatus): {
+  label: string;
+  badgeClass: string;
+  dotClass: 'ok' | 'err' | 'offline';
+} {
+  if (status === 'green') {
+    return { label: 'Acierto', badgeClass: 'active', dotClass: 'ok' };
+  }
+  if (status === 'red') {
+    return { label: 'Desvío', badgeClass: 'error', dotClass: 'err' };
+  }
+  return { label: 'Neutral', badgeClass: 'offline', dotClass: 'offline' };
 }
 
 export const MetricsTab: React.FC<MetricsTabProps> = ({
@@ -148,6 +218,16 @@ export const MetricsTab: React.FC<MetricsTabProps> = ({
     items: [],
   });
   const [activityLoading, setActivityLoading] = useState(true);
+
+  // DEV-QUOTA-CAL-01: Admin-only Quota Calibration Diagnostics (Predicted vs Actual)
+  const [calGranularity, setCalGranularity] = useState<QuotaCalibrationGranularity>('day');
+  const [calRange, setCalRange] = useState<QuotaCalibrationRange>('7d');
+  const [calProviderFilter, setCalProviderFilter] = useState<string>('ALL');
+  const [calReport, setCalReport] = useState<QuotaCalibrationReport | null>(null);
+  const [knownCalProviders, setKnownCalProviders] = useState<Record<string, string>>({});
+  const [calLoading, setCalLoading] = useState(false);
+  const [calError, setCalError] = useState<string | null>(null);
+  const calReqIdRef = useRef(0);
 
   // Interactive hover & isolation states
   const [hoveredLatencyIndex, setHoveredLatencyIndex] = useState<number | null>(null);
@@ -203,6 +283,44 @@ export const MetricsTab: React.FC<MetricsTabProps> = ({
     }
   }, [activityRange, activityGroupBy]);
 
+  const loadCalibration = useCallback(async () => {
+    if (!isAdmin) {
+      setCalReport(null);
+      setCalError(null);
+      return;
+    }
+    const reqId = ++calReqIdRef.current;
+    setCalLoading(true);
+    setCalError(null);
+    try {
+      const report = await api.getQuotaCalibration({
+        granularity: calGranularity,
+        range: calRange,
+        ...(calProviderFilter !== 'ALL' ? { providerId: calProviderFilter } : {}),
+      });
+      if (reqId !== calReqIdRef.current) return;
+      setCalReport(report);
+      if (report.providers.length > 0) {
+        setKnownCalProviders((prev) => {
+          const next = { ...prev };
+          for (const p of report.providers) {
+            next[p.providerId] = p.providerName;
+          }
+          return next;
+        });
+      }
+    } catch (err) {
+      if (reqId !== calReqIdRef.current) return;
+      setCalError(
+        err instanceof ApiError
+          ? err.message
+          : 'No se pudo obtener el diagnóstico de calibración de cuotas.'
+      );
+    } finally {
+      if (reqId === calReqIdRef.current) setCalLoading(false);
+    }
+  }, [isAdmin, calGranularity, calRange, calProviderFilter]);
+
   useEffect(() => {
     void loadTelemetry();
   }, [loadTelemetry]);
@@ -211,12 +329,41 @@ export const MetricsTab: React.FC<MetricsTabProps> = ({
     void loadActivity();
   }, [loadActivity]);
 
+  useEffect(() => {
+    if (isAdmin) {
+      void loadCalibration();
+    }
+  }, [isAdmin, loadCalibration]);
+
+  const calibrationProviderOptions = useMemo(() => {
+    const map = new Map<string, string>(Object.entries(knownCalProviders));
+    for (const p of freeQuota?.providers ?? []) {
+      map.set(p.providerId, p.providerName);
+    }
+    for (const p of calReport?.providers ?? []) {
+      map.set(p.providerId, p.providerName);
+    }
+    return Array.from(map.entries());
+  }, [knownCalProviders, freeQuota?.providers, calReport?.providers]);
+
   const sortedUsedSpeedModels = useMemo(() => {
     const used = speedData.models.filter((m) => m.sampleCount > 0);
     return [...used].sort((a, b) => {
-      if (speedSort === 'tps_desc') return b.tokensPerSec.p50 - a.tokensPerSec.p50;
-      if (speedSort === 'ttft_asc') return a.ttftMs.p50 - b.ttftMs.p50;
-      if (speedSort === 'ttft_desc') return b.ttftMs.p50 - a.ttftMs.p50;
+      if (speedSort === 'tps_desc') {
+        const av = getModelSpeedPercentile(a, 'tps', 'p50') ?? -1;
+        const bv = getModelSpeedPercentile(b, 'tps', 'p50') ?? -1;
+        return bv - av;
+      }
+      if (speedSort === 'ttft_asc') {
+        const av = getModelSpeedPercentile(a, 'ttft', 'p50') ?? Number.POSITIVE_INFINITY;
+        const bv = getModelSpeedPercentile(b, 'ttft', 'p50') ?? Number.POSITIVE_INFINITY;
+        return av - bv;
+      }
+      if (speedSort === 'ttft_desc') {
+        const av = getModelSpeedPercentile(a, 'ttft', 'p50') ?? -1;
+        const bv = getModelSpeedPercentile(b, 'ttft', 'p50') ?? -1;
+        return bv - av;
+      }
       return b.sampleCount - a.sampleCount;
     });
   }, [speedData.models, speedSort]);
@@ -256,10 +403,19 @@ export const MetricsTab: React.FC<MetricsTabProps> = ({
   const plotH = svgH - padT - padB;
 
   const latencyBuckets = latencyData.buckets;
+  const hasAnyLatencyData = useMemo(() => {
+    return latencyBuckets.some((b) =>
+      PERCENTILE_SERIES.some((s) => getBucketPercentile(b, s.key) !== null)
+    );
+  }, [latencyBuckets]);
+
   const maxLatencyMs = useMemo(() => {
     let m = 100;
     for (const b of latencyBuckets) {
-      m = Math.max(m, b.p50, b.p75, b.p90, b.p95, b.p99);
+      for (const s of PERCENTILE_SERIES) {
+        const v = getBucketPercentile(b, s.key);
+        if (v !== null && v > m) m = v;
+      }
     }
     return Math.ceil(m * 1.12);
   }, [latencyBuckets]);
@@ -277,24 +433,55 @@ export const MetricsTab: React.FC<MetricsTabProps> = ({
   function buildCurvePath(
     key: keyof Pick<LatencyBucketPoint, 'p50' | 'p75' | 'p90' | 'p95' | 'p99'>
   ): string {
-    const xs = latencyBuckets.map((_, idx) => bucketX(idx));
-    const ys = latencyBuckets.map((b) => latencyY(b[key]));
-    return buildSmoothSvgPath(xs, ys);
+    // Split into contiguous non-null runs so missing buckets never collapse to 0 ms
+    const segments: string[] = [];
+    let xs: number[] = [];
+    let ys: number[] = [];
+    for (let idx = 0; idx < latencyBuckets.length; idx++) {
+      const val = getBucketPercentile(latencyBuckets[idx], key);
+      if (val !== null) {
+        xs.push(bucketX(idx));
+        ys.push(latencyY(val));
+      } else if (xs.length > 0) {
+        segments.push(buildSmoothSvgPath(xs, ys));
+        xs = [];
+        ys = [];
+      }
+    }
+    if (xs.length > 0) {
+      segments.push(buildSmoothSvgPath(xs, ys));
+    }
+    return segments.join(' ');
   }
 
   const latencyAvgs = useMemo(() => {
-    if (latencyBuckets.length === 0) {
-      return { p50: 0, p75: 0, p90: 0, p95: 0, p99: 0 };
-    }
-    const n = latencyBuckets.length;
-    return {
-      p50: Math.round(latencyBuckets.reduce((s, b) => s + b.p50, 0) / n),
-      p75: Math.round(latencyBuckets.reduce((s, b) => s + b.p75, 0) / n),
-      p90: Math.round(latencyBuckets.reduce((s, b) => s + b.p90, 0) / n),
-      p95: Math.round(latencyBuckets.reduce((s, b) => s + b.p95, 0) / n),
-      p99: Math.round(latencyBuckets.reduce((s, b) => s + b.p99, 0) / n),
+    const keys = ['p50', 'p75', 'p90', 'p95', 'p99'] as const;
+    const result: Record<(typeof keys)[number], number | null> = {
+      p50: null,
+      p75: null,
+      p90: null,
+      p95: null,
+      p99: null,
     };
-  }, [latencyBuckets]);
+    for (const k of keys) {
+      const overallVal = latencyData.overallRaw?.[k];
+      if (typeof overallVal === 'number' && Number.isFinite(overallVal)) {
+        result[k] = Math.round(overallVal);
+        continue;
+      }
+      let sum = 0;
+      let count = 0;
+      for (const b of latencyBuckets) {
+        const v = getBucketPercentile(b, k);
+        if (v !== null) {
+          sum += v;
+          count += 1;
+        }
+      }
+      result[k] = count > 0 ? Math.round(sum / count) : null;
+    }
+    return result;
+  }, [latencyBuckets, latencyData.overallRaw]);
 
   const activeLatencyBucket =
     hoveredLatencyIndex !== null ? latencyBuckets[hoveredLatencyIndex] ?? null : null;
@@ -334,6 +521,7 @@ export const MetricsTab: React.FC<MetricsTabProps> = ({
           onClick={() => {
             void loadTelemetry();
             void loadActivity();
+            if (isAdmin) void loadCalibration();
           }}
         >
           Actualizar métricas
@@ -640,66 +828,106 @@ export const MetricsTab: React.FC<MetricsTabProps> = ({
                     </div>
                   ) : null}
 
-                  {/* HU-20: 7-Day Horizontal Error Bars for Tools & Structured Output */}
-                  <div className="horiz-err-grid">
-                    <div
-                      className="horiz-err-item"
-                      title={`Tasa de error en llamadas a herramientas (últimos 7 días): ${prov.toolErrorRate7d.toFixed(1)}%`}
-                    >
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          fontSize: '0.8rem',
-                        }}
-                      >
-                        <span style={{ fontWeight: 500, color: 'var(--sub)' }}>
-                          Tool call error rate (7d)
-                        </span>
-                        <strong className="mono">{prov.toolErrorRate7d.toFixed(1)}%</strong>
-                      </div>
-                      <div className="horiz-track">
+                  {/* HU-20: 7-Day Horizontal Error Bars for Tools & Structured Output (LOG-05 strict null) */}
+                  {(() => {
+                    const toolErr =
+                      prov.toolErrorRate7dNullable !== undefined
+                        ? prov.toolErrorRate7dNullable
+                        : prov.totalRequests7d === 0
+                          ? null
+                          : prov.toolErrorRate7d;
+                    const structErr =
+                      prov.structuredErrorRate7dNullable !== undefined
+                        ? prov.structuredErrorRate7dNullable
+                        : prov.totalRequests7d === 0
+                          ? null
+                          : prov.structuredErrorRate7d;
+                    return (
+                      <div className="horiz-err-grid">
                         <div
-                          className="horiz-fill"
-                          style={{
-                            width: `${Math.max(prov.toolErrorRate7d > 0 ? 3 : 0, Math.min(100, prov.toolErrorRate7d))}%`,
-                            background: errorBarColor(prov.toolErrorRate7d),
-                          }}
-                        />
-                      </div>
-                    </div>
+                          className="horiz-err-item"
+                          title={
+                            toolErr !== null
+                              ? `Tasa de error en llamadas a herramientas (últimos 7 días): ${toolErr.toFixed(1)}%`
+                              : 'Sin datos de llamadas a herramientas en los últimos 7 días'
+                          }
+                        >
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              fontSize: '0.8rem',
+                            }}
+                          >
+                            <span style={{ fontWeight: 500, color: 'var(--sub)' }}>
+                              Error en llamadas a herramientas (7d)
+                            </span>
+                            <strong
+                              className="mono"
+                              style={toolErr === null ? { color: 'var(--sub)' } : undefined}
+                            >
+                              {toolErr !== null ? `${toolErr.toFixed(1)}%` : '—'}
+                            </strong>
+                          </div>
+                          <div className="horiz-track">
+                            <div
+                              className="horiz-fill"
+                              style={{
+                                width:
+                                  toolErr !== null
+                                    ? `${Math.max(toolErr > 0 ? 3 : 0, Math.min(100, toolErr))}%`
+                                    : '0%',
+                                background:
+                                  toolErr !== null ? errorBarColor(toolErr) : 'transparent',
+                              }}
+                            />
+                          </div>
+                        </div>
 
-                    <div
-                      className="horiz-err-item"
-                      title={`Tasa de error en salidas estructuradas JSON (últimos 7 días): ${prov.structuredErrorRate7d.toFixed(1)}%`}
-                    >
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          fontSize: '0.8rem',
-                        }}
-                      >
-                        <span style={{ fontWeight: 500, color: 'var(--sub)' }}>
-                          Structured output error rate (7d)
-                        </span>
-                        <strong className="mono">
-                          {prov.structuredErrorRate7d.toFixed(1)}%
-                        </strong>
-                      </div>
-                      <div className="horiz-track">
                         <div
-                          className="horiz-fill"
-                          style={{
-                            width: `${Math.max(prov.structuredErrorRate7d > 0 ? 3 : 0, Math.min(100, prov.structuredErrorRate7d))}%`,
-                            background: errorBarColor(prov.structuredErrorRate7d),
-                          }}
-                        />
+                          className="horiz-err-item"
+                          title={
+                            structErr !== null
+                              ? `Tasa de error en salidas estructuradas JSON (últimos 7 días): ${structErr.toFixed(1)}%`
+                              : 'Sin datos de salidas estructuradas JSON en los últimos 7 días'
+                          }
+                        >
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              fontSize: '0.8rem',
+                            }}
+                          >
+                            <span style={{ fontWeight: 500, color: 'var(--sub)' }}>
+                              Error en salidas estructuradas JSON (7d)
+                            </span>
+                            <strong
+                              className="mono"
+                              style={structErr === null ? { color: 'var(--sub)' } : undefined}
+                            >
+                              {structErr !== null ? `${structErr.toFixed(1)}%` : '—'}
+                            </strong>
+                          </div>
+                          <div className="horiz-track">
+                            <div
+                              className="horiz-fill"
+                              style={{
+                                width:
+                                  structErr !== null
+                                    ? `${Math.max(structErr > 0 ? 3 : 0, Math.min(100, structErr))}%`
+                                    : '0%',
+                                background:
+                                  structErr !== null ? errorBarColor(structErr) : 'transparent',
+                              }}
+                            />
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                  </div>
+                    );
+                  })()}
                 </div>
               );
             })}
@@ -730,7 +958,7 @@ export const MetricsTab: React.FC<MetricsTabProps> = ({
           </div>
         </div>
 
-        {latencyBuckets.length === 0 ? (
+        {latencyBuckets.length === 0 || !hasAnyLatencyData ? (
           <div className="empty-state" style={{ padding: '26px 16px' }}>
             <p className="field-hint">
               Aún no hay muestras de latencia registradas. En cuanto fluyan peticiones por{' '}
@@ -813,17 +1041,21 @@ export const MetricsTab: React.FC<MetricsTabProps> = ({
                       strokeWidth="1"
                       strokeDasharray="2 2"
                     />
-                    {PERCENTILE_SERIES.map((serie) => (
-                      <circle
-                        key={serie.key}
-                        cx={bucketX(hoveredLatencyIndex)}
-                        cy={latencyY(activeLatencyBucket[serie.key])}
-                        r={4}
-                        fill={serie.color}
-                        stroke="var(--panel)"
-                        strokeWidth={1.8}
-                      />
-                    ))}
+                    {PERCENTILE_SERIES.map((serie) => {
+                      const val = getBucketPercentile(activeLatencyBucket, serie.key);
+                      if (val === null) return null;
+                      return (
+                        <circle
+                          key={serie.key}
+                          cx={bucketX(hoveredLatencyIndex)}
+                          cy={latencyY(val)}
+                          r={4}
+                          fill={serie.color}
+                          stroke="var(--panel)"
+                          strokeWidth={1.8}
+                        />
+                      );
+                    })}
                   </g>
                 ) : null}
 
@@ -930,7 +1162,7 @@ export const MetricsTab: React.FC<MetricsTabProps> = ({
                         {serie.label}
                       </span>
                       <span className="mono" style={{ fontWeight: 600 }}>
-                        {formatLatencyValue(activeLatencyBucket[serie.key])}
+                        {formatLatencyValue(getBucketPercentile(activeLatencyBucket, serie.key))}
                       </span>
                     </div>
                   ))}
@@ -954,9 +1186,10 @@ export const MetricsTab: React.FC<MetricsTabProps> = ({
             {/* Interactive 5-Row Percentile Legend Table (OpenRouter Performance layout) */}
             <div className="p-legend">
               {PERCENTILE_SERIES.map((serie) => {
-                const liveVal = activeLatencyBucket
-                  ? Math.round(activeLatencyBucket[serie.key])
+                const rawLive = activeLatencyBucket
+                  ? getBucketPercentile(activeLatencyBucket, serie.key)
                   : latencyAvgs[serie.key];
+                const liveVal = rawLive !== null ? Math.round(rawLive) : null;
                 const modeLabel = activeLatencyBucket
                   ? formatBucketTimeLabel(
                       activeLatencyBucket.timestamp,
@@ -1078,26 +1311,30 @@ export const MetricsTab: React.FC<MetricsTabProps> = ({
                             Throughput (tok/s) · P50 → P99
                           </div>
                           <div className="pct-pill-group">
-                            {THROUGHPUT_SERIES.map((s) => (
-                              <span key={s.key} className="pct-chip">
-                                <i
-                                  className="p-dot"
-                                  style={{
-                                    background: s.color,
-                                    display: 'inline-block',
-                                    marginRight: 5,
-                                  }}
-                                />
-                                <strong style={{ marginRight: 5 }}>{s.label}</strong>
-                                <span className="mono">
-                                  {m.tokensPerSec[s.key].toLocaleString('es-ES', {
-                                    minimumFractionDigits: 1,
-                                    maximumFractionDigits: 1,
-                                  })}{' '}
-                                  tok/s
+                            {THROUGHPUT_SERIES.map((s) => {
+                              const tpsVal = getModelSpeedPercentile(m, 'tps', s.key);
+                              return (
+                                <span key={s.key} className="pct-chip">
+                                  <i
+                                    className="p-dot"
+                                    style={{
+                                      background: s.color,
+                                      display: 'inline-block',
+                                      marginRight: 5,
+                                    }}
+                                  />
+                                  <strong style={{ marginRight: 5 }}>{s.label}</strong>
+                                  <span className="mono">
+                                    {tpsVal !== null
+                                      ? `${tpsVal.toLocaleString('es-ES', {
+                                          minimumFractionDigits: 1,
+                                          maximumFractionDigits: 1,
+                                        })} tok/s`
+                                      : '—'}
+                                  </span>
                                 </span>
-                              </span>
-                            ))}
+                              );
+                            })}
                           </div>
                         </div>
 
@@ -1106,22 +1343,27 @@ export const MetricsTab: React.FC<MetricsTabProps> = ({
                             Latencia TTFT (ms) · P50 → P99
                           </div>
                           <div className="pct-pill-group">
-                            {PERCENTILE_SERIES.map((s) => (
-                              <span key={s.key} className="pct-chip">
-                                <i
-                                  className="p-dot"
-                                  style={{
-                                    background: s.color,
-                                    display: 'inline-block',
-                                    marginRight: 5,
-                                  }}
-                                />
-                                <strong style={{ marginRight: 5 }}>{s.label}</strong>
-                                <span className="mono">
-                                  {Math.round(m.ttftMs[s.key]).toLocaleString('es-ES')} ms
+                            {PERCENTILE_SERIES.map((s) => {
+                              const ttftVal = getModelSpeedPercentile(m, 'ttft', s.key);
+                              return (
+                                <span key={s.key} className="pct-chip">
+                                  <i
+                                    className="p-dot"
+                                    style={{
+                                      background: s.color,
+                                      display: 'inline-block',
+                                      marginRight: 5,
+                                    }}
+                                  />
+                                  <strong style={{ marginRight: 5 }}>{s.label}</strong>
+                                  <span className="mono">
+                                    {ttftVal !== null
+                                      ? `${Math.round(ttftVal).toLocaleString('es-ES')} ms`
+                                      : '—'}
+                                  </span>
                                 </span>
-                              </span>
-                            ))}
+                              );
+                            })}
                           </div>
                         </div>
                       </div>
@@ -1147,32 +1389,44 @@ export const MetricsTab: React.FC<MetricsTabProps> = ({
                           >
                             {m.modelFullId}
                           </div>
-                          {PERCENTILE_SERIES.map((s) => (
-                            <div
-                              key={s.key}
-                              style={{
-                                display: 'flex',
-                                justifyContent: 'space-between',
-                                gap: 16,
-                              }}
-                            >
-                              <span
+                          {PERCENTILE_SERIES.map((s) => {
+                            const ttftVal = getModelSpeedPercentile(m, 'ttft', s.key);
+                            const tpsVal = getModelSpeedPercentile(m, 'tps', s.key);
+                            return (
+                              <div
+                                key={s.key}
                                 style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: 6,
-                                  color: 'var(--tooltip-sub)',
+                                  display: 'flex',
+                                  justifyContent: 'space-between',
+                                  gap: 16,
                                 }}
                               >
-                                <i className="p-dot" style={{ background: s.color }} />
-                                {s.label}
-                              </span>
-                              <span className="mono" style={{ fontWeight: 600 }}>
-                                {Math.round(m.ttftMs[s.key])} ms ·{' '}
-                                {m.tokensPerSec[s.key].toFixed(1)} tok/s
-                              </span>
-                            </div>
-                          ))}
+                                <span
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                    color: 'var(--tooltip-sub)',
+                                  }}
+                                >
+                                  <i className="p-dot" style={{ background: s.color }} />
+                                  {s.label}
+                                </span>
+                                <span className="mono" style={{ fontWeight: 600 }}>
+                                  {ttftVal !== null
+                                    ? `${Math.round(ttftVal).toLocaleString('es-ES')} ms`
+                                    : '—'}{' '}
+                                  ·{' '}
+                                  {tpsVal !== null
+                                    ? `${tpsVal.toLocaleString('es-ES', {
+                                        minimumFractionDigits: 1,
+                                        maximumFractionDigits: 1,
+                                      })} tok/s`
+                                    : '—'}
+                                </span>
+                              </div>
+                            );
+                          })}
                           {onOpenModel ? (
                             <div
                               style={{
@@ -1201,52 +1455,64 @@ export const MetricsTab: React.FC<MetricsTabProps> = ({
                   Caché de prompt y ahorro de cuota por proveedor
                 </h3>
                 <div className="kpi-grid">
-                  {speedData.cacheByProvider.map((c) => (
-                    <div
-                      key={c.providerId}
-                      className="horiz-err-item"
-                      role={onOpenProvider ? 'button' : undefined}
-                      tabIndex={onOpenProvider ? 0 : undefined}
-                      title={onOpenProvider ? `Abrir proveedor ${c.providerName}` : undefined}
-                      style={onOpenProvider ? { cursor: 'pointer' } : undefined}
-                      onClick={() => onOpenProvider?.(c.providerId)}
-                      onKeyDown={(e) => {
-                        if (onOpenProvider && (e.key === 'Enter' || e.key === ' ')) {
-                          e.preventDefault();
-                          onOpenProvider(c.providerId);
-                        }
-                      }}
-                    >
+                  {speedData.cacheByProvider.map((c) => {
+                    const hitRate =
+                      c.cacheHitRateNullable !== undefined
+                        ? c.cacheHitRateNullable
+                        : c.promptTokens > 0
+                          ? c.cacheHitRate
+                          : null;
+                    return (
                       <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
+                        key={c.providerId}
+                        className="horiz-err-item"
+                        role={onOpenProvider ? 'button' : undefined}
+                        tabIndex={onOpenProvider ? 0 : undefined}
+                        title={onOpenProvider ? `Abrir proveedor ${c.providerName}` : undefined}
+                        style={onOpenProvider ? { cursor: 'pointer' } : undefined}
+                        onClick={() => onOpenProvider?.(c.providerId)}
+                        onKeyDown={(e) => {
+                          if (onOpenProvider && (e.key === 'Enter' || e.key === ' ')) {
+                            e.preventDefault();
+                            onOpenProvider(c.providerId);
+                          }
                         }}
                       >
-                        <strong>{c.providerName}</strong>
-                        <span
-                          className="mono"
-                          style={{ color: 'var(--ok)', fontWeight: 600 }}
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                          }}
                         >
-                          {c.cacheHitRate.toFixed(1)}%
+                          <strong>{c.providerName}</strong>
+                          <span
+                            className="mono"
+                            style={{
+                              color: hitRate !== null ? 'var(--ok)' : 'var(--sub)',
+                              fontWeight: 600,
+                            }}
+                          >
+                            {hitRate !== null ? `${hitRate.toFixed(1)}%` : '—'}
+                          </span>
+                        </div>
+                        <div className="horiz-track">
+                          <div
+                            className="horiz-fill"
+                            style={{
+                              width:
+                                hitRate !== null ? `${Math.min(100, Math.max(0, hitRate))}%` : '0%',
+                              background: 'var(--c-cache-hit)',
+                            }}
+                          />
+                        </div>
+                        <span className="field-hint">
+                          {c.cachedTokens.toLocaleString('es-ES')} en caché /{' '}
+                          {c.promptTokens.toLocaleString('es-ES')} tokens de prompt
                         </span>
                       </div>
-                      <div className="horiz-track">
-                        <div
-                          className="horiz-fill"
-                          style={{
-                            width: `${Math.min(100, Math.max(0, c.cacheHitRate))}%`,
-                            background: 'var(--c-cache-hit)',
-                          }}
-                        />
-                      </div>
-                      <span className="field-hint">
-                        {c.cachedTokens.toLocaleString('es-ES')} cached /{' '}
-                        {c.promptTokens.toLocaleString('es-ES')} prompt tokens
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             ) : null}
@@ -1653,6 +1919,348 @@ export const MetricsTab: React.FC<MetricsTabProps> = ({
           </div>
         )}
       </section>
+
+      {/* 5. DEV-QUOTA-CAL-01: Admin-Only Quota Calibration Diagnostics (Predicted vs Actual) */}
+      {isAdmin ? (
+        <section className="card" aria-labelledby="quota-calibration-section-title">
+          <div className="card-header">
+            <div>
+              <h2 id="quota-calibration-section-title" className="card-title">
+                Calibración de Cuotas (Predicho vs Real)
+                <span className="meta-tag accent">Admin · Diagnóstico</span>
+                <InfoTip text="Compara el límite congelado al inicio de cada bucket UTC (anti-trampa) contra el consumo real y el punto exacto de agotamiento sostenido 429. Verde: acierto dentro de ±10 % (mín. ±2 u.) con 429; Rojo: overshoot o agotamiento prematuro; Neutral: sin agotamiento ni overshoot o sin límite predicho." />
+              </h2>
+              <p className="field-hint" style={{ marginTop: 3 }}>
+                Snapshots congelados por bucket UTC con semáforo determinista (tolerancia ±
+                {calReport?.tolerancePct ?? 10} %, mínimo ±2 unidades).
+              </p>
+            </div>
+
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <select
+                aria-label="Granularidad de calibración"
+                className="select-compact"
+                value={calGranularity}
+                onChange={(e) => {
+                  const nextGran = e.target.value as QuotaCalibrationGranularity;
+                  setCalGranularity(nextGran);
+                  if (nextGran === 'hour' && calRange === '30d') {
+                    setCalRange('7d');
+                  }
+                }}
+              >
+                <option value="day">Buckets diarios (UTC)</option>
+                <option value="hour">Buckets horarios (UTC)</option>
+              </select>
+
+              <select
+                aria-label="Rango de calibración"
+                className="select-compact"
+                value={calRange}
+                onChange={(e) => setCalRange(e.target.value as QuotaCalibrationRange)}
+              >
+                <option value="24h">Últimas 24 h</option>
+                <option value="7d">Últimos 7 días</option>
+                {calGranularity === 'day' ? <option value="30d">Últimos 30 días</option> : null}
+              </select>
+
+              {calibrationProviderOptions.length > 1 || calProviderFilter !== 'ALL' ? (
+                <select
+                  aria-label="Filtrar calibración por proveedor"
+                  className="select-compact"
+                  value={calProviderFilter}
+                  onChange={(e) => setCalProviderFilter(e.target.value)}
+                >
+                  <option value="ALL">Todos los proveedores</option>
+                  {calibrationProviderOptions.map(([pid, pname]) => (
+                    <option key={`cal-opt-${pid}`} value={pid}>
+                      {pname}
+                    </option>
+                  ))}
+                </select>
+              ) : null}
+
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={calLoading}
+                onClick={() => void loadCalibration()}
+              >
+                {calLoading ? 'Consultando…' : 'Recargar'}
+              </button>
+            </div>
+          </div>
+
+          {calError ? (
+            <div className="alert alert-error" role="alert" style={{ marginBottom: 14 }}>
+              <div style={{ flex: 1 }}>
+                <span>{calError}</span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => void loadCalibration()}
+              >
+                Reintentar
+              </button>
+            </div>
+          ) : null}
+
+          {calLoading && !calReport ? (
+            <p className="field-hint">Cargando snapshots de calibración de cuotas…</p>
+          ) : !calReport || calReport.providers.length === 0 ? (
+            <div className="empty-state" style={{ padding: '24px 16px' }}>
+              <p className="field-hint">
+                Aún no existen snapshots de calibración registrados en el rango seleccionado. Al
+                fluir tráfico o producirse respuestas <code className="mono">429</code>, aparecerá
+                aquí la comparativa Predicho vs Real.
+              </p>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              {/* Global KPI Cards (strict null -> '—', never '0%') */}
+              <div className="kpi-grid">
+                <div className="horiz-err-item">
+                  <span className="field-hint">Precisión global (accuracy)</span>
+                  <strong
+                    className="mono"
+                    style={{
+                      fontSize: '1.25rem',
+                      color:
+                        calReport.summary.accuracyPct === null
+                          ? 'var(--sub)'
+                          : calReport.summary.accuracyPct >= 80
+                            ? 'var(--ok)'
+                            : calReport.summary.accuracyPct >= 50
+                              ? 'var(--partial)'
+                              : 'var(--err)',
+                    }}
+                  >
+                    {calReport.summary.accuracyPct !== null
+                      ? `${calReport.summary.accuracyPct.toFixed(1)}%`
+                      : '—'}
+                  </strong>
+                  <span className="field-hint" style={{ fontSize: '0.73rem' }}>
+                    {calReport.summary.evaluatedBuckets}{' '}
+                    {calReport.summary.evaluatedBuckets === 1 ? 'evaluado' : 'evaluados'} de{' '}
+                    {calReport.summary.totalBuckets}{' '}
+                    {calReport.summary.totalBuckets === 1 ? 'bucket' : 'buckets'}
+                  </span>
+                </div>
+
+                <div className="horiz-err-item">
+                  <span className="field-hint">Error medio abs. (MAE)</span>
+                  <strong
+                    className="mono"
+                    style={{
+                      fontSize: '1.25rem',
+                      color:
+                        calReport.summary.meanAbsErrorPct === null ? 'var(--sub)' : 'var(--fg)',
+                    }}
+                  >
+                    {calReport.summary.meanAbsErrorPct !== null
+                      ? `${calReport.summary.meanAbsErrorPct.toFixed(1)}%`
+                      : '—'}
+                  </strong>
+                  <span className="field-hint" style={{ fontSize: '0.73rem' }}>
+                    Tolerancia: ±{calReport.tolerancePct}% (mín. ±2 u.)
+                  </span>
+                </div>
+
+                <div className="horiz-err-item">
+                  <span className="field-hint">Semáforo de buckets</span>
+                  <div className="cal-semaphore-strip" style={{ marginTop: 4 }}>
+                    <span className="cal-semaphore-pill green">
+                      <span className="status-dot ok" />
+                      {calReport.summary.greenCount}{' '}
+                      {calReport.summary.greenCount === 1 ? 'verde' : 'verdes'}
+                    </span>
+                    <span className="cal-semaphore-pill red">
+                      <span className="status-dot err" />
+                      {calReport.summary.redCount}{' '}
+                      {calReport.summary.redCount === 1 ? 'rojo' : 'rojos'}
+                    </span>
+                    <span className="cal-semaphore-pill neutral">
+                      <span className="status-dot offline" />
+                      {calReport.summary.neutralCount}{' '}
+                      {calReport.summary.neutralCount === 1 ? 'neutral' : 'neutrales'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Per-Provider Calibration Breakdown */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                {calReport.providers.map((prov) => (
+                  <div key={`cal-prov-${prov.providerId}`} className="provider-section">
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: '0.94rem', color: 'var(--fg)' }}>
+                          {prov.providerName}
+                        </strong>
+                        <code className="key-prefix-pill">{prov.providerId}</code>
+                        <span className="meta-tag">
+                          {prov.unit === 'requests'
+                            ? 'Unidad: peticiones'
+                            : prov.unit === 'tokens'
+                              ? 'Unidad: tokens'
+                              : 'Sin límite numérico'}
+                        </span>
+                        <span className="meta-tag accent">
+                          Ventana: {formatQuotaWindow(prov.activeWindow)}
+                        </span>
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                        <span className="mono" style={{ fontSize: '0.8rem', color: 'var(--sub)' }}>
+                          Precisión:{' '}
+                          <strong style={{ color: 'var(--fg)' }}>
+                            {prov.summary.accuracyPct !== null
+                              ? `${prov.summary.accuracyPct.toFixed(1)}%`
+                              : '—'}
+                          </strong>
+                        </span>
+                        <span className="mono" style={{ fontSize: '0.8rem', color: 'var(--sub)' }}>
+                          MAE:{' '}
+                          <strong style={{ color: 'var(--fg)' }}>
+                            {prov.summary.meanAbsErrorPct !== null
+                              ? `${prov.summary.meanAbsErrorPct.toFixed(1)}%`
+                              : '—'}
+                          </strong>
+                        </span>
+                      </div>
+                    </div>
+
+                    {prov.buckets.length === 0 ? (
+                      <p className="field-hint">
+                        Sin buckets registrados para este proveedor en el rango seleccionado.
+                      </p>
+                    ) : (
+                      <>
+                        {/* Compact visual semaphore strip */}
+                        <div className="cal-semaphore-strip" aria-label={`Semáforo de ${prov.providerName}`}>
+                          {prov.buckets.map((b) => {
+                            const sm = calibrationStatusMeta(b.status);
+                            return (
+                              <span
+                                key={`sem-${prov.providerId}-${b.bucketStart}`}
+                                className={`cal-semaphore-pill ${b.status}`}
+                                title={`${b.label}: ${sm.label} · Predicho: ${formatCalibrationMetricVal(b.predictedLimit, b.unit)} · Real: ${formatCalibrationMetricVal(b.actualUsed, b.unit)}${b.deltaPct !== null ? ` · Delta: ${b.deltaPct > 0 ? '+' : ''}${b.deltaPct.toFixed(1)}%` : ''}`}
+                              >
+                                <span className={`status-dot ${sm.dotClass}`} />
+                                {b.label}
+                              </span>
+                            );
+                          })}
+                        </div>
+
+                        <div className="table-wrap">
+                          <table className="bf-table compact">
+                            <thead>
+                              <tr>
+                                <th>Bucket (UTC)</th>
+                                <th>Semáforo</th>
+                                <th>Predicho</th>
+                                <th>Usado real</th>
+                                <th>Al agotar (429)</th>
+                                <th>Desvío</th>
+                                <th>Confianza / Claves</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {prov.buckets.map((b) => {
+                                const sm = calibrationStatusMeta(b.status);
+                                const hasDrift =
+                                  b.predictedLimit !== null &&
+                                  b.latestPredictedLimit !== null &&
+                                  b.latestPredictedLimit !== b.predictedLimit;
+                                return (
+                                  <tr key={`row-${prov.providerId}-${b.bucketStart}`}>
+                                    <td className="mono" style={{ fontWeight: 600 }}>
+                                      {b.label}
+                                    </td>
+                                    <td>
+                                      <span className={`status-badge ${sm.badgeClass}`}>
+                                        <span className={`status-dot ${sm.dotClass}`} />
+                                        {sm.label}
+                                      </span>
+                                    </td>
+                                    <td className="mono">
+                                      {formatCalibrationMetricVal(b.predictedLimit, b.unit)}
+                                      {hasDrift ? (
+                                        <span
+                                          className="field-hint"
+                                          style={{ display: 'block', fontSize: '0.72rem' }}
+                                        >
+                                          Actual:{' '}
+                                          {formatCalibrationMetricVal(
+                                            b.latestPredictedLimit,
+                                            b.unit
+                                          )}
+                                        </span>
+                                      ) : null}
+                                    </td>
+                                    <td className="mono" style={{ fontWeight: 600 }}>
+                                      {formatCalibrationMetricVal(b.actualUsed, b.unit)}
+                                    </td>
+                                    <td className="mono">
+                                      {b.allKeysExhausted && b.exhaustedUsed !== null ? (
+                                        <span
+                                          title={
+                                            b.exhaustedAt ? `Agotado en ${b.exhaustedAt}` : undefined
+                                          }
+                                        >
+                                          {formatCalibrationMetricVal(b.exhaustedUsed, b.unit)}
+                                        </span>
+                                      ) : (
+                                        <span style={{ color: 'var(--sub)' }}>—</span>
+                                      )}
+                                    </td>
+                                    <td
+                                      className="mono"
+                                      style={{
+                                        fontWeight: 600,
+                                        color:
+                                          b.deltaPct === null
+                                            ? 'var(--sub)'
+                                            : b.status === 'green'
+                                              ? 'var(--ok)'
+                                              : b.status === 'red'
+                                                ? 'var(--err)'
+                                                : 'var(--fg)',
+                                      }}
+                                    >
+                                      {b.deltaPct !== null
+                                        ? `${b.deltaPct > 0 ? '+' : ''}${b.deltaPct.toFixed(1)}%`
+                                        : '—'}
+                                    </td>
+                                    <td style={{ fontSize: '0.78rem', color: 'var(--sub)' }}>
+                                      {formatQuotaConfidence(b.confidence)} · {b.usableKeysCount}{' '}
+                                      {b.usableKeysCount === 1 ? 'clave' : 'claves'}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      ) : null}
     </>
   );
 };

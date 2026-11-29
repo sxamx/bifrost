@@ -48,13 +48,16 @@ const ModelTelemetryBlock: React.FC<ModelTelemetryBlockProps> = ({ model }) => {
       const fullLow = model.fullId.toLowerCase();
       const shortLow = model.modelId.toLowerCase();
       const provLow = model.providerId.toLowerCase();
+      const qualifiedLow = `${provLow}/${shortLow}`;
 
       if (spdRes.status === 'fulfilled') {
+        // UI-03: Exact match only — avoid substring collisions between similar model IDs
         const mMatch =
           spdRes.value.models.find(
             (x) =>
               x.modelFullId.toLowerCase() === fullLow ||
-              x.modelFullId.toLowerCase().includes(shortLow)
+              (x.providerId.toLowerCase() === provLow &&
+                x.modelFullId.toLowerCase() === qualifiedLow)
           ) ?? null;
         setSpeedEntry(mMatch);
         const cMatch =
@@ -67,11 +70,13 @@ const ModelTelemetryBlock: React.FC<ModelTelemetryBlockProps> = ({ model }) => {
         setUptimeEntry(uMatch);
       }
       if (actRes.status === 'fulfilled') {
+        // UI-03: Exact match on model key/label to prevent substring collisions
         const aMatch =
           actRes.value.items.find(
             (a) =>
               a.key.toLowerCase() === fullLow ||
-              a.label.toLowerCase().includes(shortLow.split(':')[0])
+              a.label.toLowerCase() === fullLow ||
+              a.key.toLowerCase() === qualifiedLow
           ) ?? null;
         setActivityEntry(aMatch);
       }
@@ -117,17 +122,23 @@ const ModelTelemetryBlock: React.FC<ModelTelemetryBlockProps> = ({ model }) => {
               </div>
               {speedEntry ? (
                 <div className="p-legend" style={{ borderTop: 'none', paddingTop: 0 }}>
-                  {MODEL_PCT_KEYS.map((s) => (
-                    <div key={`tp-${s.key}`} className="p-row">
-                      <span className="p-left">
-                        <i className="p-dot" style={{ background: s.tpCol }} />
-                        {s.label}
-                      </span>
-                      <span className="p-right">
-                        <strong>{speedEntry.tokensPerSec[s.key].toFixed(1)} tok/s</strong>
-                      </span>
-                    </div>
-                  ))}
+                  {MODEL_PCT_KEYS.map((s) => {
+                    const val =
+                      speedEntry.rawTokensPerSec !== undefined
+                        ? speedEntry.rawTokensPerSec[s.key]
+                        : speedEntry.tokensPerSec[s.key];
+                    return (
+                      <div key={`tp-${s.key}`} className="p-row">
+                        <span className="p-left">
+                          <i className="p-dot" style={{ background: s.tpCol }} />
+                          {s.label}
+                        </span>
+                        <span className="p-right">
+                          <strong>{val !== null ? `${val.toFixed(1)} tok/s` : '—'}</strong>
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
               ) : (
                 <p className="field-hint">Sin muestras de velocidad aún para este modelo.</p>
@@ -142,17 +153,23 @@ const ModelTelemetryBlock: React.FC<ModelTelemetryBlockProps> = ({ model }) => {
               </div>
               {speedEntry ? (
                 <div className="p-legend" style={{ borderTop: 'none', paddingTop: 0 }}>
-                  {MODEL_PCT_KEYS.map((s) => (
-                    <div key={`ttft-${s.key}`} className="p-row">
-                      <span className="p-left">
-                        <i className="p-dot" style={{ background: s.latCol }} />
-                        {s.label}
-                      </span>
-                      <span className="p-right">
-                        <strong>{Math.round(speedEntry.ttftMs[s.key])} ms</strong>
-                      </span>
-                    </div>
-                  ))}
+                  {MODEL_PCT_KEYS.map((s) => {
+                    const val =
+                      speedEntry.rawTtftMs !== undefined
+                        ? speedEntry.rawTtftMs[s.key]
+                        : speedEntry.ttftMs[s.key];
+                    return (
+                      <div key={`ttft-${s.key}`} className="p-row">
+                        <span className="p-left">
+                          <i className="p-dot" style={{ background: s.latCol }} />
+                          {s.label}
+                        </span>
+                        <span className="p-right">
+                          <strong>{val !== null ? `${Math.round(val)} ms` : '—'}</strong>
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
               ) : (
                 <p className="field-hint">Sin muestras de latencia TTFT aún para este modelo.</p>
@@ -166,7 +183,12 @@ const ModelTelemetryBlock: React.FC<ModelTelemetryBlockProps> = ({ model }) => {
               <div className="horiz-err-item">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span className="field-hint">Uptime proveedor (60d)</span>
-                  <strong className="mono" style={{ color: 'var(--ok)' }}>
+                  <strong
+                    className="mono"
+                    style={{
+                      color: uptimeEntry.overallUptimePct !== null ? 'var(--ok)' : 'var(--sub)',
+                    }}
+                  >
                     {uptimeEntry.overallUptimePct !== null
                       ? `${uptimeEntry.overallUptimePct.toFixed(2)}%`
                       : '—'}
@@ -191,36 +213,69 @@ const ModelTelemetryBlock: React.FC<ModelTelemetryBlockProps> = ({ model }) => {
                     );
                   })}
                 </div>
-                <span className="field-hint" style={{ fontSize: '11px' }}>
-                  Tools err 7d: <strong className="mono">{uptimeEntry.toolErrorRate7d.toFixed(1)}%</strong> · JSON err:{' '}
-                  <strong className="mono">{uptimeEntry.structuredErrorRate7d.toFixed(1)}%</strong>
-                </span>
+                {(() => {
+                  const toolErr =
+                    uptimeEntry.toolErrorRate7dNullable !== undefined
+                      ? uptimeEntry.toolErrorRate7dNullable
+                      : uptimeEntry.totalRequests7d === 0
+                        ? null
+                        : uptimeEntry.toolErrorRate7d;
+                  const structErr =
+                    uptimeEntry.structuredErrorRate7dNullable !== undefined
+                      ? uptimeEntry.structuredErrorRate7dNullable
+                      : uptimeEntry.totalRequests7d === 0
+                        ? null
+                        : uptimeEntry.structuredErrorRate7d;
+                  return (
+                    <span className="field-hint" style={{ fontSize: '11px' }}>
+                      Tools err 7d:{' '}
+                      <strong className="mono">
+                        {toolErr !== null ? `${toolErr.toFixed(1)}%` : '—'}
+                      </strong>{' '}
+                      · JSON err:{' '}
+                      <strong className="mono">
+                        {structErr !== null ? `${structErr.toFixed(1)}%` : '—'}
+                      </strong>
+                    </span>
+                  );
+                })()}
               </div>
             ) : null}
 
-            {cacheEntry ? (
-              <div className="horiz-err-item">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span className="field-hint">Cache hit rate ({cacheEntry.providerName})</span>
-                  <strong className="mono" style={{ color: 'var(--c-cache-hit)' }}>
-                    {cacheEntry.cacheHitRate.toFixed(1)}%
-                  </strong>
+            {cacheEntry ? (() => {
+              const hitRate =
+                cacheEntry.cacheHitRateNullable !== undefined
+                  ? cacheEntry.cacheHitRateNullable
+                  : cacheEntry.promptTokens > 0
+                    ? cacheEntry.cacheHitRate
+                    : null;
+              return (
+                <div className="horiz-err-item">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span className="field-hint">Cache hit rate ({cacheEntry.providerName})</span>
+                    <strong
+                      className="mono"
+                      style={{ color: hitRate !== null ? 'var(--c-cache-hit)' : 'var(--sub)' }}
+                    >
+                      {hitRate !== null ? `${hitRate.toFixed(1)}%` : '—'}
+                    </strong>
+                  </div>
+                  <div className="horiz-track">
+                    <div
+                      className="horiz-fill"
+                      style={{
+                        width: hitRate !== null ? `${Math.min(100, Math.max(0, hitRate))}%` : '0%',
+                        background: 'var(--c-cache-hit)',
+                      }}
+                    />
+                  </div>
+                  <span className="field-hint" style={{ fontSize: '11px' }}>
+                    {cacheEntry.cachedTokens.toLocaleString('es-ES')} cached /{' '}
+                    {cacheEntry.promptTokens.toLocaleString('es-ES')} prompt
+                  </span>
                 </div>
-                <div className="horiz-track">
-                  <div
-                    className="horiz-fill"
-                    style={{
-                      width: `${Math.min(100, Math.max(0, cacheEntry.cacheHitRate))}%`,
-                      background: 'var(--c-cache-hit)',
-                    }}
-                  />
-                </div>
-                <span className="field-hint" style={{ fontSize: '11px' }}>
-                  {cacheEntry.cachedTokens.toLocaleString('es-ES')} cached /{' '}
-                  {cacheEntry.promptTokens.toLocaleString('es-ES')} prompt
-                </span>
-              </div>
-            ) : null}
+              );
+            })() : null}
 
             {activityEntry ? (
               <div className="horiz-err-item">
@@ -494,15 +549,19 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
     const raw = initialModelFullId.trim();
     if (!raw) return;
     const q = raw.toLowerCase();
+    // UI-03: Strict exact-match resolution to prevent partial-substring collisions
+    const exactFull = models.find((m) => m.fullId.toLowerCase() === q);
+    const exactModelIdMatches = !exactFull
+      ? models.filter((m) => m.modelId.toLowerCase() === q)
+      : [];
+    const exactCanonicalMatches =
+      !exactFull && exactModelIdMatches.length === 0
+        ? models.filter((m) => (m.canonicalModelId ?? '').toLowerCase() === q)
+        : [];
     const matched =
-      models.find((m) => m.fullId.toLowerCase() === q) ??
-      models.find((m) => m.modelId.toLowerCase() === q) ??
-      models.find(
-        (m) =>
-          m.fullId.toLowerCase().includes(q) ||
-          m.name.toLowerCase().includes(q) ||
-          q.includes(m.modelId.toLowerCase().split(':')[0])
-      );
+      exactFull ??
+      (exactModelIdMatches.length === 1 ? exactModelIdMatches[0] : undefined) ??
+      (exactCanonicalMatches.length === 1 ? exactCanonicalMatches[0] : undefined);
     void openModelDetail(matched ? matched.fullId : raw);
     onInitialModelConsumed?.();
   }, [initialModelFullId, loading, models, openModelDetail, onInitialModelConsumed]);
@@ -760,6 +819,15 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
           allModels={models}
           onSelectPeerModel={(targetId) => void openModelDetail(targetId)}
         />
+
+        <footer className="bench-attribution-footer">
+          <span>
+            Metadatos y precios de referencia del catálogo:{' '}
+            <a href="https://models.dev" target="_blank" rel="noopener noreferrer">
+              models.dev
+            </a>
+          </span>
+        </footer>
       </div>
     );
   }
@@ -1114,6 +1182,15 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
           })}
         </div>
       )}
+
+      <footer className="bench-attribution-footer" style={{ marginTop: 18 }}>
+        <span>
+          Metadatos y precios de referencia del catálogo:{' '}
+          <a href="https://models.dev" target="_blank" rel="noopener noreferrer">
+            models.dev
+          </a>
+        </span>
+      </footer>
     </>
   );
 };

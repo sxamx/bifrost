@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { api, ApiError } from '../api';
 import type {
+  AddProviderKeyInput,
   ExitNodeItem,
   MarketplaceProviderEntry,
   ModelSyncDiff,
+  ProviderKeyEgressMode,
   ProviderKeyItem,
   ProviderKeyTestResult,
   ProviderModelItem,
@@ -28,7 +30,9 @@ interface ProviderVaultCardProps {
 }
 
 interface PendingCollisionConfirmation {
-  key: ProviderKeyItem;
+  mode: 'reassign' | 'add';
+  key?: ProviderKeyItem;
+  pendingAddInput?: AddProviderKeyInput;
   targetNode: ExitNodeItem;
   existingKeysOnNode: ProviderKeyItem[];
 }
@@ -53,19 +57,102 @@ function formatDiffLabel(diff: ModelSyncDiff): string {
   return `${diff.addedCount} ${addedWord}, ${diff.retiredCount} ${retiredWord}`;
 }
 
-function statusBadgeLabel(status: ProviderKeyItem['status']): string {
-  switch (status) {
+function resolveKeyEgressValue(key: ProviderKeyItem): string {
+  if (key.egressMode === 'node' && key.nodeId) {
+    return `node:${key.nodeId}`;
+  }
+  if (key.egressMode === 'direct') {
+    return 'direct';
+  }
+  return 'none';
+}
+
+function parseEgressSelection(rawValue: string): {
+  egressMode: ProviderKeyEgressMode;
+  nodeId: string | null;
+} {
+  if (rawValue === 'direct') {
+    return { egressMode: 'direct', nodeId: null };
+  }
+  if (rawValue.startsWith('node:')) {
+    const id = rawValue.slice('node:'.length).trim();
+    if (id) return { egressMode: 'node', nodeId: id };
+  }
+  return { egressMode: 'none', nodeId: null };
+}
+
+function resolveKeyVisualState(
+  key: ProviderKeyItem,
+  assignedNode: ExitNodeItem | null
+): {
+  label: string;
+  badgeClass: string;
+  dotClass: 'ok' | 'partial' | 'offline' | 'err';
+  blockedReason: string | null;
+  offlineNodeHint: string | null;
+} {
+  const isNodeOffline =
+    key.egressMode === 'node' &&
+    (key.status === 'no_node' || !assignedNode || assignedNode.status !== 'online');
+
+  if (isNodeOffline) {
+    const nodeName = assignedNode?.name ?? key.nodeId ?? 'desconocido';
+    const nodeStateLabel =
+      assignedNode?.status === 'unresponsive' ? 'sin respuesta' : 'desconectado';
+    return {
+      label: 'Nodo offline · Bloqueada',
+      badgeClass: 'error',
+      dotClass: 'err',
+      blockedReason: `El nodo externo «${nodeName}» está ${nodeStateLabel}. El tráfico saliente y las pruebas están bloqueados.`,
+      offlineNodeHint: `Nodo «${nodeName}» ${nodeStateLabel} — tráfico bloqueado`,
+    };
+  }
+
+  if (key.egressMode === 'none' || key.status === 'no_node') {
+    return {
+      label: 'Sin nodo · Bloqueada',
+      badgeClass: 'offline',
+      dotClass: 'offline',
+      blockedReason:
+        'Salida en «Sin nodo»: el 100 % del tráfico saliente y pruebas están bloqueados. Selecciona «Máquina principal» o un «Nodo externo» en línea.',
+      offlineNodeHint: null,
+    };
+  }
+
+  switch (key.status) {
     case 'active':
-      return 'Activa';
+      return {
+        label: 'Activa',
+        badgeClass: 'active',
+        dotClass: 'ok',
+        blockedReason: null,
+        offlineNodeHint: null,
+      };
     case 'rate_limited':
-      return 'Rate limit';
-    case 'no_node':
-      return 'Sin nodo / Fuera de servicio';
+      return {
+        label: 'Rate limit',
+        badgeClass: 'rate_limited',
+        dotClass: 'partial',
+        blockedReason: null,
+        offlineNodeHint: null,
+      };
     case 'disabled':
-      return 'Desactivada';
+      return {
+        label: 'Desactivada',
+        badgeClass: 'offline',
+        dotClass: 'offline',
+        blockedReason: null,
+        offlineNodeHint: null,
+      };
     case 'error':
     default:
-      return 'Error';
+      return {
+        label: 'Error',
+        badgeClass: 'error',
+        dotClass: 'err',
+        blockedReason: null,
+        offlineNodeHint: null,
+      };
   }
 }
 
@@ -106,14 +193,14 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
   const [label, setLabel] = useState('');
   const [secret, setSecret] = useState('');
   const [quotaInput, setQuotaInput] = useState('');
+  const [addEgressSelection, setAddEgressSelection] = useState<string>('none');
   const [savingKey, setSavingKey] = useState(false);
 
-  // HU-08 & HU-11d Node Assignment & IP-Sharing Warning state
+  // UX-NODE-01 & HU-11d Unified Egress Mode & IP-Sharing Warning state
   const [updatingKeyNodeId, setUpdatingKeyNodeId] = useState<string | null>(null);
   const [collisionPrompt, setCollisionPrompt] = useState<PendingCollisionConfirmation | null>(null);
 
-  // HU-27 & HU-29 Key toggle & test state
-  const [togglingKeyId, setTogglingKeyId] = useState<string | null>(null);
+  // HU-29 Key test state
   const [testingKeyId, setTestingKeyId] = useState<string | null>(null);
   const [keyTestResults, setKeyTestResults] = useState<Record<string, ProviderKeyTestResult>>({});
 
@@ -131,6 +218,64 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
 
   const hasSavedKeys = keys.length >= 1;
   const hasDetectedModels = models.length > 0 || Boolean(provider.lastModelsSyncAt);
+
+  function buildFallbackNode(nodeId: string): ExitNodeItem {
+    return (
+      nodes.find((n) => n.id === nodeId) ?? {
+        id: nodeId,
+        name: nodeId,
+        mode: 'tailscale',
+        endpoint: '',
+        status: 'online',
+        lastSeenAt: null,
+        lastRotatedAt: null,
+      }
+    );
+  }
+
+  async function executeAddKey(input: AddProviderKeyInput) {
+    setCardError(null);
+    setCollisionError(null);
+    setSavingKey(true);
+    try {
+      await api.addProviderKey(provider.id, input);
+      setLabel('');
+      setSecret('');
+      setQuotaInput('');
+      setAddEgressSelection('none');
+      setShowAddKeyForm(false);
+      setCollisionPrompt(null);
+      await onRefreshAll();
+    } catch (err) {
+      if (
+        !input.confirmForce &&
+        input.egressMode === 'node' &&
+        input.nodeId &&
+        err instanceof ApiError &&
+        (err.data.code === 'NODE_PROVIDER_COLLISION' ||
+          Boolean(err.data.requiresConfirmation) ||
+          (err.status === 409 && !err.data.code))
+      ) {
+        const siblings = keys.filter((other) => other.nodeId === input.nodeId);
+        setCollisionPrompt({
+          mode: 'add',
+          pendingAddInput: input,
+          targetNode: buildFallbackNode(input.nodeId),
+          existingKeysOnNode: siblings,
+        });
+      } else {
+        const msg =
+          err instanceof ApiError ? err.message : 'No se pudo guardar la clave cifrada.';
+        if (input.confirmForce) {
+          setCollisionError(msg);
+        } else {
+          setCardError(msg);
+        }
+      }
+    } finally {
+      setSavingKey(false);
+    }
+  }
 
   async function handleAddKey(e: React.FormEvent) {
     e.preventDefault();
@@ -153,43 +298,52 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
       parsedQuota = Math.floor(n);
     }
 
-    setSavingKey(true);
-    try {
-      await api.addProviderKey(provider.id, {
-        label: cleanLabel,
-        secret: cleanSecret,
-        dailyQuotaLimit: parsedQuota,
-      });
-      setLabel('');
-      setSecret('');
-      setQuotaInput('');
-      setShowAddKeyForm(false);
-      await onRefreshAll();
-    } catch (err) {
-      setCardError(
-        err instanceof ApiError ? err.message : 'No se pudo guardar la clave cifrada.'
-      );
-    } finally {
-      setSavingKey(false);
+    const { egressMode, nodeId } = parseEgressSelection(addEgressSelection);
+    const payload: AddProviderKeyInput = {
+      label: cleanLabel,
+      secret: cleanSecret,
+      dailyQuotaLimit: parsedQuota,
+      egressMode,
+      ...(egressMode === 'node' ? { nodeId } : { nodeId: null }),
+      ...(egressMode === 'none' ? { status: 'no_node' } : {}),
+    };
+
+    if (egressMode === 'node' && nodeId) {
+      const existingSameProviderKeys = keys.filter((other) => other.nodeId === nodeId);
+      if (existingSameProviderKeys.length > 0) {
+        setCollisionPrompt({
+          mode: 'add',
+          pendingAddInput: payload,
+          targetNode: buildFallbackNode(nodeId),
+          existingKeysOnNode: existingSameProviderKeys,
+        });
+        return;
+      }
     }
+
+    await executeAddKey(payload);
   }
 
   const [collisionError, setCollisionError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!collisionPrompt) return;
     setCollisionError(null);
+  }, [collisionPrompt]);
+
+  useEffect(() => {
+    if (!collisionPrompt) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !updatingKeyNodeId) {
+      if (e.key === 'Escape' && !updatingKeyNodeId && !savingKey) {
         setCollisionPrompt(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [collisionPrompt, updatingKeyNodeId]);
+  }, [collisionPrompt, updatingKeyNodeId, savingKey]);
 
-  async function executeNodeAssignment(
+  async function executeKeyEgressChange(
     key: ProviderKeyItem,
+    egressMode: ProviderKeyEgressMode,
     targetNodeId: string | null,
     confirmForce: boolean
   ) {
@@ -198,37 +352,36 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
     setUpdatingKeyNodeId(key.id);
 
     try {
-      await api.assignKeyNode(provider.id, key.id, targetNodeId, confirmForce);
+      await api.setKeyEgress(provider.id, key.id, {
+        egressMode,
+        nodeId: egressMode === 'node' ? targetNodeId : null,
+        confirmForce,
+      });
       setCollisionPrompt(null);
       await onRefreshAll();
     } catch (err) {
       // If backend responds 409 / requiresConfirmation for same-provider IP sharing, trigger HU-11d modal
       if (
         !confirmForce &&
+        egressMode === 'node' &&
         targetNodeId &&
         err instanceof ApiError &&
-        (err.status === 409 || Boolean(err.data.requiresConfirmation))
+        (err.data.code === 'NODE_PROVIDER_COLLISION' ||
+          Boolean(err.data.requiresConfirmation) ||
+          (err.status === 409 && !err.data.code))
       ) {
-        const foundNode = nodes.find((n) => n.id === targetNodeId) ?? {
-          id: targetNodeId,
-          name: targetNodeId,
-          mode: 'tailscale',
-          endpoint: '',
-          status: 'online',
-          lastSeenAt: null,
-          lastRotatedAt: null,
-        };
         const siblings = keys.filter((other) => other.id !== key.id && other.nodeId === targetNodeId);
         setCollisionPrompt({
+          mode: 'reassign',
           key,
-          targetNode: foundNode,
+          targetNode: buildFallbackNode(targetNodeId),
           existingKeysOnNode: siblings,
         });
       } else {
         const msg =
           err instanceof ApiError
             ? err.message
-            : 'No fue posible actualizar el nodo asignado a la clave.';
+            : 'No fue posible actualizar la salida asignada a la clave.';
         if (confirmForce) {
           setCollisionError(msg);
         } else {
@@ -240,37 +393,30 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
     }
   }
 
-  function handleSelectKeyNode(key: ProviderKeyItem, rawValue: string) {
-    const nextNodeId = rawValue === '' ? null : rawValue;
-    if (nextNodeId === (key.nodeId ?? null)) {
+  function handleSelectKeyEgress(key: ProviderKeyItem, rawValue: string) {
+    const { egressMode, nodeId: nextNodeId } = parseEgressSelection(rawValue);
+    const currentValue = resolveKeyEgressValue(key);
+    if (rawValue === currentValue && key.status !== 'disabled') {
       return;
     }
 
     // HU-11d: Check if target node already holds another key of THIS same provider
-    if (nextNodeId !== null) {
+    if (egressMode === 'node' && nextNodeId !== null) {
       const existingSameProviderKeys = keys.filter(
         (other) => other.id !== key.id && other.nodeId === nextNodeId
       );
       if (existingSameProviderKeys.length > 0) {
-        const targetNode = nodes.find((n) => n.id === nextNodeId) ?? {
-          id: nextNodeId,
-          name: nextNodeId,
-          mode: 'tailscale',
-          endpoint: '',
-          status: 'online',
-          lastSeenAt: null,
-          lastRotatedAt: null,
-        };
         setCollisionPrompt({
+          mode: 'reassign',
           key,
-          targetNode,
+          targetNode: buildFallbackNode(nextNodeId),
           existingKeysOnNode: existingSameProviderKeys,
         });
         return;
       }
     }
 
-    void executeNodeAssignment(key, nextNodeId, false);
+    void executeKeyEgressChange(key, egressMode, nextNodeId, false);
   }
 
   async function handleDetectModels() {
@@ -315,22 +461,6 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
       );
     } finally {
       setSyncingModels(false);
-    }
-  }
-
-  async function handleToggleKey(key: ProviderKeyItem) {
-    setCardError(null);
-    setTogglingKeyId(key.id);
-    try {
-      const nextEnabled = key.status === 'disabled';
-      await api.toggleProviderKey(provider.id, key.id, nextEnabled);
-      await onRefreshAll();
-    } catch (err) {
-      setCardError(
-        err instanceof ApiError ? err.message : 'No se pudo cambiar el estado de la clave.'
-      );
-    } finally {
-      setTogglingKeyId(null);
     }
   }
 
@@ -539,7 +669,7 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
             <h3 style={{ fontSize: '0.98rem' }}>
               Cuentas y claves cifradas ({keys.length})
             </h3>
-            <InfoTip text="Cada clave nueva se asigna automáticamente al nodo en línea con menos claves de este proveedor (reparto equitativo). Puedes cambiar el nodo manualmente en la tabla." />
+            <InfoTip text="Por seguridad, las claves nuevas se crean en «Sin nodo» (tráfico saliente bloqueado al 100 %). Elige «Máquina principal» o un «Nodo externo» en el selector para habilitar el tráfico por esa salida." />
           </div>
 
           <button
@@ -618,6 +748,40 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
                   disabled={savingKey}
                 />
               </div>
+
+              <div className="field">
+                <label htmlFor={`key-egress-${provider.id}`} className="field-label">
+                  Salida inicial
+                  <InfoTip text="Por defecto se guarda en «Sin nodo» (bloqueo total de tráfico saliente) para evitar fugas de IP accidentalmente." />
+                </label>
+                <select
+                  id={`key-egress-${provider.id}`}
+                  className="input"
+                  value={addEgressSelection}
+                  onChange={(e) => setAddEgressSelection(e.target.value)}
+                  disabled={savingKey}
+                >
+                  <option value="none">Sin nodo (bloqueado)</option>
+                  <option value="direct">Máquina principal</option>
+                  {nodes.length > 0 ? (
+                    <optgroup label="Nodo externo">
+                      {nodes.map((nodeOpt) => {
+                        const statusTxt =
+                          nodeOpt.status === 'online'
+                            ? 'En línea'
+                            : nodeOpt.status === 'unresponsive'
+                              ? 'Sin respuesta'
+                              : 'Desconectado';
+                        return (
+                          <option key={nodeOpt.id} value={`node:${nodeOpt.id}`}>
+                            {nodeOpt.name} · {statusTxt}
+                          </option>
+                        );
+                      })}
+                    </optgroup>
+                  ) : null}
+                </select>
+              </div>
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
@@ -657,7 +821,7 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
                 <tr>
                   <th>Etiqueta</th>
                   <th>Terminación</th>
-                  <th>Nodo de salida asignado</th>
+                  <th>Salida de tráfico</th>
                   <th>Estado</th>
                   <th style={{ textAlign: 'right' }}>Acción</th>
                 </tr>
@@ -667,6 +831,9 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
                   const assignedNode = k.nodeId
                     ? nodes.find((n) => n.id === k.nodeId) ?? null
                     : null;
+                  const egressSelectValue = resolveKeyEgressValue(k);
+                  const visualState = resolveKeyVisualState(k, assignedNode);
+                  const isTestBlocked = Boolean(visualState.blockedReason);
 
                   return (
                     <tr key={k.id}>
@@ -684,38 +851,49 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
                       <td>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                           <select
-                            aria-label={`Nodo asignado para ${k.label}`}
+                            aria-label={`Salida de tráfico para ${k.label}`}
                             className="select-compact"
-                            style={{ maxWidth: 230 }}
+                            style={{ maxWidth: 240 }}
                             title={
-                              assignedNode
-                                ? `${assignedNode.name} (${assignedNode.endpoint})`
-                                : 'Directo / Sin nodo'
+                              egressSelectValue === 'none'
+                                ? 'Sin nodo: tráfico saliente bloqueado al 100 %'
+                                : egressSelectValue === 'direct'
+                                  ? 'Máquina principal (salida directa desde el servidor Core)'
+                                  : assignedNode
+                                    ? `Nodo externo: ${assignedNode.name} (${assignedNode.endpoint})`
+                                    : `Nodo externo: ${k.nodeId ?? ''}`
                             }
-                            value={k.nodeId ?? ''}
+                            value={egressSelectValue}
                             disabled={updatingKeyNodeId === k.id}
-                            onChange={(e) => handleSelectKeyNode(k, e.target.value)}
+                            onChange={(e) => handleSelectKeyEgress(k, e.target.value)}
                           >
-                            <option value="">Directo / Sin nodo</option>
-                            {nodes.map((nodeOpt) => {
-                              const statusTxt =
-                                nodeOpt.status === 'online'
-                                  ? 'En línea'
-                                  : nodeOpt.status === 'unresponsive'
-                                    ? 'Sin respuesta'
-                                    : 'Desconectado';
-                              return (
-                                <option
-                                  key={nodeOpt.id}
-                                  value={nodeOpt.id}
-                                  title={`${nodeOpt.name} (${nodeOpt.endpoint})`}
-                                >
-                                  {nodeOpt.name} · {statusTxt}
-                                </option>
-                              );
-                            })}
-                            {k.nodeId && !assignedNode ? (
-                              <option value={k.nodeId}>{k.nodeId} (no disponible)</option>
+                            <option value="none">Sin nodo (bloqueado)</option>
+                            <option value="direct">Máquina principal</option>
+                            {nodes.length > 0 || (k.egressMode === 'node' && k.nodeId) ? (
+                              <optgroup label="Nodo externo">
+                                {nodes.map((nodeOpt) => {
+                                  const statusTxt =
+                                    nodeOpt.status === 'online'
+                                      ? 'En línea'
+                                      : nodeOpt.status === 'unresponsive'
+                                        ? 'Sin respuesta'
+                                        : 'Desconectado';
+                                  return (
+                                    <option
+                                      key={nodeOpt.id}
+                                      value={`node:${nodeOpt.id}`}
+                                      title={`${nodeOpt.name} (${nodeOpt.endpoint})`}
+                                    >
+                                      {nodeOpt.name} · {statusTxt}
+                                    </option>
+                                  );
+                                })}
+                                {k.egressMode === 'node' && k.nodeId && !assignedNode ? (
+                                  <option value={`node:${k.nodeId}`}>
+                                    {k.nodeId} (no disponible)
+                                  </option>
+                                ) : null}
+                              </optgroup>
                             ) : null}
                           </select>
                           {k.forcedNode ? (
@@ -726,23 +904,9 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
                       <td>
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                            <span
-                              className={`status-badge ${
-                                k.status === 'disabled' ? 'offline' : k.status
-                              }`}
-                            >
-                              <span
-                                className={`status-dot ${
-                                  k.status === 'active'
-                                    ? 'ok'
-                                    : k.status === 'rate_limited'
-                                      ? 'partial'
-                                      : k.status === 'disabled'
-                                        ? 'offline'
-                                        : 'err'
-                                }`}
-                              />
-                              {statusBadgeLabel(k.status)}
+                            <span className={`status-badge ${visualState.badgeClass}`}>
+                              <span className={`status-dot ${visualState.dotClass}`} />
+                              {visualState.label}
                             </span>
                             {k.lastError ? (
                               <InfoTip
@@ -751,6 +915,16 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
                               />
                             ) : null}
                           </div>
+                          {visualState.offlineNodeHint ? (
+                            <span
+                              style={{
+                                fontSize: '0.73rem',
+                                color: 'var(--err)',
+                              }}
+                            >
+                              {visualState.offlineNodeHint}
+                            </span>
+                          ) : null}
                           {keyTestResults[k.id] ? (
                             <span
                               className="mono"
@@ -779,27 +953,18 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
                           <button
                             type="button"
                             className="btn btn-secondary btn-sm"
-                            disabled={testingKeyId === k.id || k.status === 'no_node'}
+                            disabled={testingKeyId === k.id || isTestBlocked}
                             title={
-                              k.status === 'no_node'
-                                ? 'Asigna un nodo en línea o modo directo para probar esta clave'
-                                : 'Probar validez y latencia de esta clave'
+                              visualState.blockedReason ??
+                              'Probar validez y latencia de esta clave'
                             }
                             onClick={() => void handleTestKey(k)}
                           >
-                            {testingKeyId === k.id ? 'Probando…' : 'Probar'}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            disabled={togglingKeyId === k.id}
-                            onClick={() => void handleToggleKey(k)}
-                          >
-                            {togglingKeyId === k.id
-                              ? '…'
-                              : k.status === 'disabled'
-                                ? 'Activar'
-                                : 'Desactivar'}
+                            {testingKeyId === k.id
+                              ? 'Probando…'
+                              : isTestBlocked
+                                ? 'Probar (bloqueada)'
+                                : 'Probar'}
                           </button>
                           <button
                             type="button"
@@ -1053,7 +1218,7 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
           aria-modal="true"
           aria-labelledby={`ip-ban-risk-title-${provider.id}`}
           onClick={() => {
-            if (!updatingKeyNodeId) setCollisionPrompt(null);
+            if (!updatingKeyNodeId && !savingKey) setCollisionPrompt(null);
           }}
         >
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
@@ -1098,7 +1263,7 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
               <button
                 type="button"
                 className="btn btn-secondary"
-                disabled={Boolean(updatingKeyNodeId)}
+                disabled={Boolean(updatingKeyNodeId) || savingKey}
                 onClick={() => setCollisionPrompt(null)}
               >
                 Cancelar cambio
@@ -1106,16 +1271,26 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
               <button
                 type="button"
                 className="btn btn-danger"
-                disabled={Boolean(updatingKeyNodeId)}
-                onClick={() =>
-                  void executeNodeAssignment(
-                    collisionPrompt.key,
-                    collisionPrompt.targetNode.id,
-                    true
-                  )
-                }
+                disabled={Boolean(updatingKeyNodeId) || savingKey}
+                onClick={() => {
+                  if (collisionPrompt.mode === 'add' && collisionPrompt.pendingAddInput) {
+                    void executeAddKey({
+                      ...collisionPrompt.pendingAddInput,
+                      confirmForce: true,
+                    });
+                  } else if (collisionPrompt.key) {
+                    void executeKeyEgressChange(
+                      collisionPrompt.key,
+                      'node',
+                      collisionPrompt.targetNode.id,
+                      true
+                    );
+                  }
+                }}
               >
-                {updatingKeyNodeId ? 'Forzando asignación…' : 'Asumir riesgo y compartir nodo'}
+                {updatingKeyNodeId || savingKey
+                  ? 'Forzando asignación…'
+                  : 'Asumir riesgo y compartir nodo'}
               </button>
             </div>
           </div>

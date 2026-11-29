@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { api } from '../api';
 import { copyTextToClipboard } from '../clipboard';
 import type {
@@ -14,6 +13,7 @@ import type {
 } from '../types';
 import { InfoTip } from './InfoTip';
 import { OnboardingCard } from './OnboardingCard';
+import { safeExternalHref } from '../utils/safeExternalHref';
 
 interface OverviewTabProps {
   user: AuthUser;
@@ -43,7 +43,7 @@ function parseResetTimestampMs(nextResetAt: string | number | null): number | nu
 }
 
 function formatCountdown(targetMs: number | null, nowMs: number): string {
-  if (!targetMs) return 'Próxima medianoche UTC';
+  if (!targetMs) return '00:00 UTC';
   const diffSec = Math.max(0, Math.floor((targetMs - nowMs) / 1000));
   const hours = Math.floor(diffSec / 3600);
   const mins = Math.floor((diffSec % 3600) / 60);
@@ -51,116 +51,6 @@ function formatCountdown(targetMs: number | null, nowMs: number): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${pad(hours)}h ${pad(mins)}m ${pad(secs)}s`;
 }
-
-interface MiniSparkProps {
-  points: number[];
-  labels: string[];
-  color: string;
-  unit: string;
-}
-
-const MiniSparkline: React.FC<MiniSparkProps> = ({ points, labels, color, unit }) => {
-  const [hoverState, setHoverState] = useState<{ idx: number; top: number; left: number } | null>(
-    null
-  );
-  const xs = [6, 18, 30, 42, 54, 68];
-  const safePoints = points.length > 0 ? points : [0, 0, 0, 0, 0, 0];
-  const minV = Math.min(...safePoints, 0);
-  const maxV = Math.max(...safePoints, 1);
-  const span = Math.max(1, maxV - minV);
-  const ys = safePoints.map((v) => 28 - ((v - minV) / span) * 21);
-  const poly = xs.map((x, i) => `${x},${(ys[i] ?? 28).toFixed(1)}`).join(' ');
-  const hoverIdx = hoverState ? hoverState.idx : null;
-
-  return (
-    <div
-      className="kpi-spark-box"
-      style={{ position: 'relative' }}
-      onMouseMove={(e) => {
-        const rect = e.currentTarget.getBoundingClientRect();
-        if (rect.width <= 0 || safePoints.length === 0) return;
-        const rel = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-        const idx = Math.min(safePoints.length - 1, Math.floor(rel * safePoints.length));
-        const vw = window.innerWidth || 360;
-        const clampedLeft = Math.max(88, Math.min(vw - 88, rect.left + rect.width / 2));
-        setHoverState({ idx, top: Math.max(58, rect.top - 8), left: clampedLeft });
-      }}
-      onMouseLeave={() => setHoverState(null)}
-      onPointerLeave={() => setHoverState(null)}
-    >
-      <svg viewBox="0 0 74 34" aria-hidden="true">
-        <polyline
-          points="2,2 2,31 72,31"
-          fill="none"
-          stroke="var(--line-strong)"
-          strokeWidth="1"
-        />
-        <polyline
-          points={poly}
-          fill="none"
-          stroke={color}
-          strokeWidth="1.6"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-        {hoverIdx !== null ? (
-          <>
-            <line
-              x1={xs[hoverIdx]}
-              y1={2}
-              x2={xs[hoverIdx]}
-              y2={31}
-              stroke="var(--fg-3)"
-              strokeWidth="1"
-              strokeDasharray="2 2"
-            />
-            <circle
-              cx={xs[hoverIdx]}
-              cy={ys[hoverIdx]}
-              r={3}
-              fill={color}
-              stroke="var(--panel)"
-              strokeWidth="1.5"
-            />
-          </>
-        ) : null}
-      </svg>
-      {hoverState !== null && typeof document !== 'undefined'
-        ? createPortal(
-            <div
-              className="floating-white-tooltip"
-              style={{
-                position: 'fixed',
-                top: hoverState.top,
-                left: hoverState.left,
-                transform: 'translate(-50%, -100%)',
-                minWidth: 155,
-                padding: '6px 9px',
-                zIndex: 200,
-              }}
-            >
-              <div
-                className="mono"
-                style={{
-                  fontSize: 10.5,
-                  color: 'var(--tooltip-sub)',
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                }}
-              >
-                <span>{labels[hoverState.idx] ?? 'Ref.'}</span>
-                <strong style={{ color: 'var(--tooltip-fg)' }}>
-                  {(safePoints[hoverState.idx] ?? 0).toLocaleString('es-ES')} {unit}
-                </strong>
-              </div>
-            </div>,
-            document.body
-          )
-        : null}
-    </div>
-  );
-};
 
 function commitsMatch(a: string | null | undefined, b: string | null | undefined): boolean {
   const ca = (a ?? '').trim().toLowerCase();
@@ -206,9 +96,11 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
   const [updateStatus, setUpdateStatus] = useState<SystemUpdateStatus | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [triggeringUpdate, setTriggeringUpdate] = useState(false);
-  const [updateFeedback, setUpdateFeedback] = useState<{ text: string; isError?: boolean } | null>(
-    null
-  );
+  const [updateFeedback, setUpdateFeedback] = useState<{
+    text: string;
+    isError?: boolean;
+    isWarn?: boolean;
+  } | null>(null);
   const [updateProgress, setUpdateProgress] = useState<{
     active: boolean;
     pct: number;
@@ -447,6 +339,15 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
       setUpdateStatus(st);
       if (st.error) {
         setUpdateFeedback({ text: st.error, isError: true });
+      } else if (
+        st.runtimeMode === 'docker' &&
+        st.dockerImageBuilding === true &&
+        !st.updateAvailable
+      ) {
+        setUpdateFeedback({
+          text: 'La imagen Docker sigue compilándose en GHCR. Reintenta en unos minutos.',
+          isWarn: true,
+        });
       } else if (!st.updateAvailable) {
         setUpdateFeedback({ text: 'Bifrost ya está en la última versión disponible.' });
       }
@@ -589,18 +490,21 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
       : countableProviders.length === 0
         ? providerQuotasList.length > 0
           ? 'none'
-          : 'tokens'
+          : summary?.totalDailyLimit !== null && summary?.totalDailyLimit !== undefined
+            ? 'tokens'
+            : 'none'
         : hasTokenProviders && hasRequestProviders
           ? 'mixed'
           : hasRequestProviders
             ? 'requests'
             : 'tokens';
 
-  const totalLimit =
+  // LOG-01: Never mix tokens and requests or fall back to token limits when unit is requests/mixed/none
+  const totalLimit: number | null =
     globalQuotaUnit === 'mixed' || globalQuotaUnit === 'none'
       ? null
       : globalQuotaUnit === 'requests'
-        ? freeQuota?.effectiveLimit ?? summary?.effectiveLimit ?? null
+        ? freeQuota?.effectiveLimit ?? null
         : freeQuota?.effectiveLimit ??
           summary?.effectiveLimit ??
           summary?.totalDailyLimit ??
@@ -608,37 +512,53 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
             ? user.dailyTokenLimit
             : null);
 
-  const usedToday =
+  const usedToday: number | null =
     globalQuotaUnit === 'mixed' || globalQuotaUnit === 'none'
-      ? 0
-      : freeQuota?.usedInWindow ??
-        (globalQuotaUnit === 'tokens' ? (summary?.usedTokensToday ?? 0) : 0);
+      ? null
+      : globalQuotaUnit === 'requests'
+        ? freeQuota?.usedInWindow ?? null
+        : freeQuota?.usedInWindow ?? (summary ? summary.usedTokensToday : null);
+
   const hasConfiguredLimit = totalLimit !== null && totalLimit > 0;
 
   const rawPctRemaining =
-    freeQuota?.quotaPercentageRemaining !== null &&
-    freeQuota?.quotaPercentageRemaining !== undefined &&
-    Number.isFinite(freeQuota.quotaPercentageRemaining)
-      ? Math.max(0, Math.min(100, Math.round(freeQuota.quotaPercentageRemaining)))
-      : summary?.quotaPercentageRemaining !== null &&
-          summary?.quotaPercentageRemaining !== undefined &&
-          Number.isFinite(summary.quotaPercentageRemaining)
-        ? Math.max(0, Math.min(100, Math.round(summary.quotaPercentageRemaining)))
-        : hasConfiguredLimit && totalLimit
-          ? Math.max(0, Math.min(100, Math.round(((totalLimit - usedToday) / totalLimit) * 100)))
-          : null;
+    globalQuotaUnit === 'mixed' || globalQuotaUnit === 'none'
+      ? null
+      : globalQuotaUnit === 'requests'
+        ? hasConfiguredLimit &&
+          freeQuota?.quotaPercentageRemaining !== null &&
+          freeQuota?.quotaPercentageRemaining !== undefined &&
+          Number.isFinite(freeQuota.quotaPercentageRemaining)
+          ? Math.max(0, Math.min(100, Math.round(freeQuota.quotaPercentageRemaining)))
+          : hasConfiguredLimit && totalLimit && usedToday !== null
+            ? Math.max(0, Math.min(100, Math.round(((totalLimit - usedToday) / totalLimit) * 100)))
+            : null
+        : hasConfiguredLimit &&
+            freeQuota?.quotaPercentageRemaining !== null &&
+            freeQuota?.quotaPercentageRemaining !== undefined &&
+            Number.isFinite(freeQuota.quotaPercentageRemaining)
+          ? Math.max(0, Math.min(100, Math.round(freeQuota.quotaPercentageRemaining)))
+          : hasConfiguredLimit &&
+              summary?.quotaPercentageRemaining !== null &&
+              summary?.quotaPercentageRemaining !== undefined &&
+              Number.isFinite(summary.quotaPercentageRemaining)
+            ? Math.max(0, Math.min(100, Math.round(summary.quotaPercentageRemaining)))
+            : hasConfiguredLimit && totalLimit && usedToday !== null
+              ? Math.max(0, Math.min(100, Math.round(((totalLimit - usedToday) / totalLimit) * 100)))
+              : null;
 
-  const pctRemaining = globalQuotaUnit === 'none' ? null : rawPctRemaining;
+  const pctRemaining = rawPctRemaining;
 
   const hasAny429 = providerQuotasList.some((pq) => pq.recent429Count7d > 0);
   const isLearningState =
     pctRemaining === null &&
     effectiveProvidersCount > 0 &&
     globalQuotaUnit !== 'none' &&
+    globalQuotaUnit !== 'mixed' &&
     (effectiveConfidence === 'inferred' || hasAny429);
 
   const globalConfidenceBadge =
-    totalLimit === null && !effectiveAdaptiveAdjusted && effectiveConfidence === 'inferred'
+    totalLimit === null && !effectiveAdaptiveAdjusted
       ? hasAny429
         ? 'En aprendizaje (429)'
         : 'Sin límite fijo'
@@ -680,7 +600,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
         ? 'esta semana'
         : 'hoy';
 
-  const sparkLabels = ['Ref. 1', 'Ref. 2', 'Ref. 3', 'Ref. 4', 'Ref. 5', 'Actual'];
+  const resetModeShort = resetMode === 'rolling_24h' ? 'móvil 24 h' : '00:00 UTC';
 
   return (
     <>
@@ -702,7 +622,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
         </div>
       </header>
 
-      {/* KPI Strip with Embedded Interactive Sparklines */}
+      {/* KPI Strip — Real Data Only (LOG-11 & LOG-12) */}
       <section className="kpi-grid-5" aria-label="Indicadores principales">
         <article
           className="kpi-card"
@@ -710,7 +630,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
           onClick={onNavigateMetrics}
         >
           <div className="kpi-top-split">
-            <div>
+            <div style={{ minWidth: 0 }}>
               <div className="kpi-label-row">
                 <span>Cuota gratuita ({windowPhrase})</span>
                 <InfoTip text="Porcentaje disponible combinando topes configurados y cabeceras x-ratelimit-*." />
@@ -719,27 +639,21 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                 {pctRemaining !== null ? `${pctRemaining}%` : '—'}
               </div>
             </div>
-            {pctRemaining !== null ? (
-              <MiniSparkline
-                points={[98, 95, 91, 86, 81, pctRemaining]}
-                labels={sparkLabels}
-                color="var(--ok)"
-                unit="%"
-              />
-            ) : null}
           </div>
           <div className="kpi-footnote">
             <span className={`status-dot ${pctRemaining !== null ? 'ok' : 'partial'}`} />
             <span>
               {pctRemaining !== null
-                ? `Reinicio en ${countdownText}`
+                ? `Reinicio ${resetModeShort} · ${countdownText}`
                 : effectiveProvidersCount === 0
                   ? 'Sin proveedores aún'
-                  : globalQuotaUnit === 'none'
-                    ? 'Sin límite numérico fijo'
-                    : isLearningState
-                      ? `En aprendizaje · reinicio ${countdownText}`
-                      : `Sin tope fijo · reinicio ${countdownText}`}
+                  : globalQuotaUnit === 'mixed'
+                    ? 'Unidades mixtas · ver desglose'
+                    : globalQuotaUnit === 'none'
+                      ? 'Sin límite fijo'
+                      : isLearningState
+                        ? `En aprendizaje · ${resetModeShort}`
+                        : `Sin límite fijo · ${resetModeShort}`}
             </span>
           </div>
         </article>
@@ -750,7 +664,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
           onClick={onNavigateMetrics}
         >
           <div className="kpi-top-split">
-            <div>
+            <div style={{ minWidth: 0 }}>
               <div className="kpi-label-row">
                 <span>
                   {globalQuotaUnit === 'requests'
@@ -764,38 +678,23 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
               <div className="kpi-value">
                 {globalQuotaUnit === 'mixed'
                   ? 'Mixto'
-                  : globalQuotaUnit === 'none'
+                  : globalQuotaUnit === 'none' || usedToday === null
                     ? '—'
                     : usedToday.toLocaleString('es-ES')}
               </div>
             </div>
-            {globalQuotaUnit === 'tokens' || globalQuotaUnit === 'requests' ? (
-              <MiniSparkline
-                points={[
-                  Math.round(usedToday * 0.12),
-                  Math.round(usedToday * 0.28),
-                  Math.round(usedToday * 0.49),
-                  Math.round(usedToday * 0.67),
-                  Math.round(usedToday * 0.85),
-                  usedToday,
-                ]}
-                labels={sparkLabels}
-                color="var(--accent)"
-                unit={unitShort}
-              />
-            ) : null}
           </div>
           <div className="kpi-footnote">
             <span>
               {globalQuotaUnit === 'mixed'
                 ? 'Tokens y peticiones según proveedor'
                 : globalQuotaUnit === 'none'
-                  ? 'Por concurrencia / sin cuota fija'
+                  ? 'Sin límite fijo / concurrencia'
                   : totalLimit
                     ? `Tope: ${totalLimit.toLocaleString('es-ES')} ${unitShort}`
                     : isLearningState
                       ? 'En aprendizaje por proveedor'
-                      : 'Cuota abierta por proveedor'}
+                      : 'Sin límite fijo'}
             </span>
           </div>
         </article>
@@ -806,26 +705,13 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
           onClick={handleAddProviderAction}
         >
           <div className="kpi-top-split">
-            <div>
+            <div style={{ minWidth: 0 }}>
               <div className="kpi-label-row">
                 <span>Proveedores conectados</span>
                 <InfoTip text="Adaptadores activos instalados en core/ listos para enrutar peticiones." />
               </div>
               <div className="kpi-value">{effectiveProvidersCount}</div>
             </div>
-            <MiniSparkline
-              points={[
-                Math.max(0, effectiveProvidersCount - 1),
-                effectiveProvidersCount,
-                effectiveProvidersCount,
-                effectiveProvidersCount,
-                effectiveProvidersCount,
-                effectiveProvidersCount,
-              ]}
-              labels={sparkLabels}
-              color="var(--ok)"
-              unit="activos"
-            />
           </div>
           <div className="kpi-footnote">
             <span className={`status-dot ${effectiveProvidersCount > 0 ? 'ok' : 'partial'}`} />
@@ -837,28 +723,19 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
           </div>
         </article>
 
-        <article className="kpi-card" onClick={onNavigateMetrics}>
+        <article
+          className="kpi-card"
+          style={{ cursor: 'pointer' }}
+          onClick={onNavigateMetrics}
+        >
           <div className="kpi-top-split">
-            <div>
+            <div style={{ minWidth: 0 }}>
               <div className="kpi-label-row">
                 <span>Modelos activos</span>
                 <InfoTip text="Catálogo combinado de modelos gratuitos expuestos por tus proveedores configurados." />
               </div>
               <div className="kpi-value">{effectiveModelsCount}</div>
             </div>
-            <MiniSparkline
-              points={[
-                Math.max(0, effectiveModelsCount - 4),
-                Math.max(0, effectiveModelsCount - 2),
-                effectiveModelsCount,
-                effectiveModelsCount,
-                effectiveModelsCount,
-                effectiveModelsCount,
-              ]}
-              labels={sparkLabels}
-              color="var(--ok)"
-              unit="modelos"
-            />
           </div>
           <div className="kpi-footnote">
             <span className={`status-dot ${effectiveModelsCount > 0 ? 'ok' : 'partial'}`} />
@@ -866,28 +743,19 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
           </div>
         </article>
 
-        <article className="kpi-card" onClick={onNavigateCreateKey}>
+        <article
+          className="kpi-card"
+          style={{ cursor: 'pointer' }}
+          onClick={onNavigateCreateKey}
+        >
           <div className="kpi-top-split">
-            <div>
+            <div style={{ minWidth: 0 }}>
               <div className="kpi-label-row">
                 <span>API Keys internas</span>
                 <InfoTip text="Llaves sk-bf-… asociadas a tu cuenta para autenticar editores y herramientas." />
               </div>
               <div className="kpi-value">{keysCount}</div>
             </div>
-            <MiniSparkline
-              points={[
-                Math.max(0, keysCount - 1),
-                keysCount,
-                keysCount,
-                keysCount,
-                keysCount,
-                keysCount,
-              ]}
-              labels={sparkLabels}
-              color="var(--accent)"
-              unit="llaves"
-            />
           </div>
           <div className="kpi-footnote">
             <span className={`status-dot ${keysCount > 0 ? 'ok' : 'partial'}`} />
@@ -896,143 +764,197 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
         </article>
       </section>
 
-      {/* HU-41 System Update Card (always accessible for admin) */}
-      {isAdmin ? (
-        <section className="card" aria-label="Estado de versión y actualizaciones de Bifrost">
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 14,
-                flexWrap: 'wrap',
-              }}
-            >
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  {updateStatus?.error ? (
-                    <span className="status-badge error">Error al comprobar</span>
-                  ) : updateStatus?.updateAvailable ? (
-                    <span className="status-badge active">Actualización disponible</span>
-                  ) : (
-                    <span className="meta-tag verified">Al día</span>
-                  )}
-                  <strong style={{ fontSize: '0.92rem' }}>
-                    {updateStatus?.error
-                      ? 'No se pudo verificar actualizaciones'
-                      : updateStatus?.updateAvailable
-                        ? updateStatus.latestCommitMessage || 'Nueva versión de Bifrost disponible'
-                        : 'Sistema Bifrost actualizado'}
-                  </strong>
-                  {(updateStatus?.currentVersion || healthInfo?.version) ? (
-                    <span className="meta-tag mono">
-                      v{updateStatus?.currentVersion || healthInfo?.version}
-                      {(updateStatus?.currentCommit || healthInfo?.buildCommit)
-                        ? ` · ${(updateStatus?.currentCommit || healthInfo?.buildCommit)?.slice(0, 7)}`
+      {/* HU-41 + UI-17 System Update Card (always accessible for admin) */}
+      {isAdmin ? (() => {
+        const isDockerImageBuilding =
+          updateStatus?.runtimeMode === 'docker' &&
+          updateStatus.dockerImageBuilding === true &&
+          !updateStatus.updateAvailable;
+        const isDockerImageNotReady =
+          updateStatus?.runtimeMode === 'docker' &&
+          (updateStatus.dockerImageBuilding === true || updateStatus.dockerImageReady === false);
+        const safeCommitHref =
+          updateStatus?.updateAvailable || isDockerImageBuilding
+            ? safeExternalHref(updateStatus?.latestCommitUrl)
+            : null;
+
+        return (
+          <section className="card" aria-label="Estado de versión y actualizaciones de Bifrost">
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 14,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    {updateStatus?.error ? (
+                      <span className="status-badge error">Error al comprobar</span>
+                    ) : isDockerImageBuilding ? (
+                      <span className="status-badge rate_limited">Compilando en GHCR</span>
+                    ) : updateStatus?.updateAvailable ? (
+                      <span className="status-badge active">Actualización disponible</span>
+                    ) : (
+                      <span className="meta-tag verified">Al día</span>
+                    )}
+                    <strong style={{ fontSize: '0.92rem' }}>
+                      {updateStatus?.error
+                        ? 'No se pudo verificar actualizaciones'
+                        : isDockerImageBuilding
+                          ? 'Compilando imagen Docker en GHCR…'
+                          : updateStatus?.updateAvailable
+                            ? updateStatus.latestCommitMessage ||
+                              'Nueva versión de Bifrost disponible'
+                            : 'Sistema Bifrost actualizado'}
+                    </strong>
+                    {updateStatus?.currentVersion || healthInfo?.version ? (
+                      <span className="meta-tag mono">
+                        v{updateStatus?.currentVersion || healthInfo?.version}
+                        {updateStatus?.currentCommit || healthInfo?.buildCommit
+                          ? ` · ${(updateStatus?.currentCommit || healthInfo?.buildCommit)?.slice(0, 7)}`
+                          : ''}
+                      </span>
+                    ) : null}
+                    {safeCommitHref ? (
+                      <a
+                        href={safeCommitHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="meta-tag accent mono"
+                        style={{ textDecoration: 'none' }}
+                      >
+                        → {updateStatus?.latestCommit?.slice(0, 7) || 'commit'} ↗
+                      </a>
+                    ) : null}
+                  </div>
+                  {isDockerImageBuilding && !updateProgress ? (
+                    <span className="field-hint">
+                      {updateStatus.latestCommitMessage
+                        ? `Último cambio: ${updateStatus.latestCommitMessage}. `
                         : ''}
+                      El botón de actualización automática permanecerá deshabilitado hasta que la
+                      imagen esté publicada en GHCR.
                     </span>
                   ) : null}
-                  {updateStatus?.updateAvailable && updateStatus.latestCommitUrl ? (
-                    <a
-                      href={updateStatus.latestCommitUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="meta-tag accent mono"
-                      style={{ textDecoration: 'none' }}
-                    >
-                      → {updateStatus.latestCommit?.slice(0, 7) || 'commit'} ↗
-                    </a>
-                  ) : null}
-                </div>
-                {updateFeedback && !updateProgress ? (
-                  <span
-                    className="field-hint"
-                    style={{ color: updateFeedback.isError ? 'var(--err)' : 'var(--ok)' }}
-                  >
-                    {updateFeedback.text}
-                  </span>
-                ) : null}
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  disabled={checkingUpdate || triggeringUpdate}
-                  onClick={() => void handleCheckUpdateNow()}
-                >
-                  {checkingUpdate ? 'Comprobando…' : 'Comprobar ahora'}
-                </button>
-                {updateStatus?.updateAvailable ? (
-                  updateStatus.canAutoUpdate ? (
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      disabled={triggeringUpdate}
-                      onClick={() => void handleTriggerUpdateNow()}
-                    >
-                      {triggeringUpdate ? 'Actualizando…' : 'Actualizar ahora'}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={() => {
-                        const cmd =
-                          updateStatus.runtimeMode === 'docker'
-                            ? 'docker compose pull && docker compose up -d'
-                            : 'git pull && npm run build && systemctl restart bifrost';
-                        void copyTextToClipboard(cmd).then((ok) => {
-                          if (!ok) return;
-                          setCopiedUpdateCmd(true);
-                          window.setTimeout(() => setCopiedUpdateCmd(false), 2200);
-                        });
+                  {updateFeedback && !updateProgress ? (
+                    <span
+                      className="field-hint"
+                      style={{
+                        color: updateFeedback.isError
+                          ? 'var(--err)'
+                          : updateFeedback.isWarn
+                            ? 'var(--partial)'
+                            : 'var(--ok)',
                       }}
                     >
-                      {copiedUpdateCmd
-                        ? '✓ Comando copiado'
-                        : `Copiar comando (${updateStatus.runtimeMode})`}
-                    </button>
-                  )
-                ) : null}
-              </div>
-            </div>
-
-            {updateProgress ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 10,
-                    fontSize: '0.82rem',
-                  }}
-                >
-                  <span style={{ color: updateProgress.isError ? 'var(--err)' : 'var(--fg-2)' }}>
-                    {updateProgress.label}
-                  </span>
-                  {!updateProgress.isError ? (
-                    <strong className="mono" style={{ color: 'var(--accent)' }}>
-                      {updateProgress.pct}%
-                    </strong>
+                      {updateFeedback.text}
+                    </span>
                   ) : null}
                 </div>
-                <div className="quota-track" style={{ height: 6 }}>
-                  <div
-                    className={`quota-fill ${updateProgress.isError ? 'critical' : 'healthy'}`}
-                    style={{
-                      width: `${updateProgress.pct}%`,
-                      transition: 'width 0.35s ease',
-                    }}
-                  />
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={checkingUpdate || triggeringUpdate}
+                    onClick={() => void handleCheckUpdateNow()}
+                  >
+                    {checkingUpdate ? 'Comprobando…' : 'Comprobar ahora'}
+                  </button>
+                  {isDockerImageBuilding ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled
+                      title="Esperando a que la imagen Docker termine de compilarse y publicarse en GHCR"
+                    >
+                      Esperando imagen GHCR…
+                    </button>
+                  ) : updateStatus?.updateAvailable ? (
+                    updateStatus.canAutoUpdate ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={triggeringUpdate || isDockerImageNotReady}
+                        title={
+                          isDockerImageNotReady
+                            ? 'Esperando a que la imagen Docker termine de publicarse en GHCR'
+                            : undefined
+                        }
+                        onClick={() => void handleTriggerUpdateNow()}
+                      >
+                        {triggeringUpdate
+                          ? 'Actualizando…'
+                          : isDockerImageNotReady
+                            ? 'Esperando imagen GHCR…'
+                            : 'Actualizar ahora'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => {
+                          const cmd =
+                            updateStatus.runtimeMode === 'docker'
+                              ? 'docker compose pull && docker compose up -d'
+                              : 'git pull && npm run build && systemctl restart bifrost';
+                          void copyTextToClipboard(cmd).then((ok) => {
+                            if (!ok) return;
+                            setCopiedUpdateCmd(true);
+                            window.setTimeout(() => setCopiedUpdateCmd(false), 2200);
+                          });
+                        }}
+                      >
+                        {copiedUpdateCmd
+                          ? '✓ Comando copiado'
+                          : `Copiar comando (${updateStatus.runtimeMode})`}
+                      </button>
+                    )
+                  ) : null}
                 </div>
               </div>
-            ) : null}
-          </div>
-        </section>
-      ) : null}
+
+              {updateProgress ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      fontSize: '0.82rem',
+                    }}
+                  >
+                    <span
+                      style={{ color: updateProgress.isError ? 'var(--err)' : 'var(--fg-2)' }}
+                    >
+                      {updateProgress.label}
+                    </span>
+                    {!updateProgress.isError ? (
+                      <strong className="mono" style={{ color: 'var(--accent)' }}>
+                        {updateProgress.pct}%
+                      </strong>
+                    ) : null}
+                  </div>
+                  <div className="quota-track" style={{ height: 6 }}>
+                    <div
+                      className={`quota-fill ${updateProgress.isError ? 'critical' : 'healthy'}`}
+                      style={{
+                        width: `${updateProgress.pct}%`,
+                        transition: 'width 0.35s ease',
+                      }}
+                    />
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </section>
+        );
+      })() : null}
 
       {/* HU-17 Primary Hero Block: "Cuota gratuita de hoy" */}
       <section className="quota-hero-card" aria-labelledby="daily-quota-hero-title">
@@ -1061,7 +983,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
               <p style={{ color: 'var(--sub)', fontSize: '0.88rem' }}>
                 Tus proveedores activos operan por concurrencia o sin límite numérico fijo de cuota.
               </p>
-            ) : totalLimit !== null && totalLimit > 0 ? (
+            ) : totalLimit !== null && totalLimit > 0 && usedToday !== null ? (
               <p style={{ color: 'var(--sub)', fontSize: '0.88rem' }}>
                 Consumidos ({windowPhrase}):{' '}
                 <strong className="mono" style={{ color: 'var(--fg)' }}>
@@ -1093,12 +1015,16 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                 ) : (
                   <>
                     {isLearningState
-                      ? 'En aprendizaje (sin tope fijo aún)'
-                      : 'Sin tope numérico asignado'}{' '}
-                    · Consumo registrado ({windowPhrase}):{' '}
-                    <strong className="mono" style={{ color: 'var(--fg)' }}>
-                      {usedToday.toLocaleString('es-ES')} {unitLabel}
-                    </strong>
+                      ? 'En aprendizaje (sin límite fijo aún)'
+                      : 'Sin límite fijo'}{' '}
+                    {usedToday !== null ? (
+                      <>
+                        · Consumo registrado ({windowPhrase}):{' '}
+                        <strong className="mono" style={{ color: 'var(--fg)' }}>
+                          {usedToday.toLocaleString('es-ES')} {unitLabel}
+                        </strong>
+                      </>
+                    ) : null}
                   </>
                 )}
               </p>
@@ -1117,11 +1043,13 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                 <span className="field-hint">
                   {effectiveProvidersCount === 0
                     ? 'sin claves aún'
-                    : globalQuotaUnit === 'none'
-                      ? 'sin límite fijo'
-                      : isLearningState
-                        ? 'en aprendizaje'
-                        : 'cuota abierta'}
+                    : globalQuotaUnit === 'mixed'
+                      ? 'unidades mixtas'
+                      : globalQuotaUnit === 'none'
+                        ? 'Sin límite fijo'
+                        : isLearningState
+                          ? 'en aprendizaje'
+                          : 'Sin límite fijo'}
                 </span>
               </>
             )}
@@ -1133,7 +1061,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
           role="progressbar"
           aria-valuemin={0}
           aria-valuemax={100}
-          aria-valuenow={pctRemaining ?? 0}
+          aria-valuenow={pctRemaining ?? undefined}
           aria-label="Porcentaje de cuota gratuita disponible"
         >
           <div

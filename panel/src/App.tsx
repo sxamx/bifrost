@@ -191,6 +191,10 @@ export const App: React.FC = () => {
   const [guestInfoModalOpen, setGuestInfoModalOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [workspaceVersion, setWorkspaceVersion] = useState(0);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const guestModalRef = useRef<HTMLDivElement | null>(null);
+  const mobileSheetRef = useRef<HTMLDivElement | null>(null);
 
   // Theme & Palette Studio State
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
@@ -284,10 +288,12 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Keyboard shortcut ⌘K / Ctrl+K & Escape
+  // Keyboard shortcut ⌘K / Ctrl+K (only when authenticated — UI-10) & Escape
   useEffect(() => {
+    const isAuthenticated = stage === 'authenticated' && Boolean(user);
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        if (!isAuthenticated) return;
         e.preventDefault();
         setCmdOpen((prev) => !prev);
       } else if (e.key === 'Escape') {
@@ -298,14 +304,41 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [stage, user]);
 
+  // UI-07: Manage focus cleanly when App modals/drawers open and restore focus on close
   useEffect(() => {
-    if (cmdOpen) {
-      setCmdQuery('');
-      window.setTimeout(() => cmdInputRef.current?.focus(), 20);
+    const anyModalOpen = cmdOpen || guestInfoModalOpen || mobileMenuOpen;
+    let focusTimer: number | null = null;
+    if (anyModalOpen) {
+      if (!previousFocusRef.current && document.activeElement instanceof HTMLElement) {
+        previousFocusRef.current = document.activeElement;
+      }
+      if (cmdOpen) {
+        setCmdQuery('');
+        focusTimer = window.setTimeout(() => cmdInputRef.current?.focus(), 20);
+      } else if (guestInfoModalOpen) {
+        focusTimer = window.setTimeout(() => {
+          const btn = guestModalRef.current?.querySelector<HTMLElement>('button, [tabindex]');
+          btn?.focus();
+        }, 20);
+      } else if (mobileMenuOpen) {
+        focusTimer = window.setTimeout(() => {
+          const btn = mobileSheetRef.current?.querySelector<HTMLElement>('button, [tabindex]');
+          btn?.focus();
+        }, 20);
+      }
+    } else if (previousFocusRef.current) {
+      const toRestore = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (toRestore.isConnected) {
+        toRestore.focus();
+      }
     }
-  }, [cmdOpen]);
+    return () => {
+      if (focusTimer !== null) window.clearTimeout(focusTimer);
+    };
+  }, [cmdOpen, guestInfoModalOpen, mobileMenuOpen]);
 
   async function handleTriggerInstallPwa() {
     if (!installPromptEvt) return;
@@ -484,17 +517,83 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const handleBackupRestored = useCallback(async () => {
+    const reqSession = sessionVersionRef.current;
+    setProvidersLoading(true);
+    setNodesLoading(true);
+    setKeysLoading(true);
+    const [providersResult, nodesResult, keysResult, meResult, healthResult] =
+      await Promise.allSettled([
+        api.getProviders(),
+        api.getNodes(),
+        api.getKeys(),
+        api.getMe(),
+        api.getHealth(),
+      ]);
+    if (reqSession !== sessionVersionRef.current) return;
+
+    if (providersResult.status === 'fulfilled' && Array.isArray(providersResult.value?.providers)) {
+      const hydrated = await enrichProvidersWithKeys(providersResult.value.providers);
+      if (reqSession !== sessionVersionRef.current) return;
+      setProviders(hydrated);
+      setProvidersLoaded(true);
+    } else {
+      setProviders([]);
+      setProvidersLoaded(false);
+    }
+    setProvidersLoading(false);
+
+    if (nodesResult.status === 'fulfilled' && Array.isArray(nodesResult.value)) {
+      setNodes(nodesResult.value);
+    } else {
+      setNodes([]);
+    }
+    setNodesLoading(false);
+
+    if (keysResult.status === 'fulfilled' && Array.isArray(keysResult.value?.keys)) {
+      setKeys(keysResult.value.keys);
+    } else {
+      setKeys([]);
+    }
+    setKeysLoading(false);
+
+    if (healthResult.status === 'fulfilled') {
+      setBuildInfo({
+        version: healthResult.value.version,
+        buildCommit: healthResult.value.buildCommit,
+      });
+    }
+
+    if (meResult.status === 'fulfilled') {
+      setUser(meResult.value.user);
+      setStats(meResult.value.stats ?? EMPTY_STATS);
+      setWorkspaceVersion((v) => v + 1);
+    } else if (meResult.reason instanceof ApiError && meResult.reason.status === 401) {
+      setUser(null);
+      setStage('login');
+    }
+  }, []);
+
   async function handleLogout() {
     sessionVersionRef.current += 1;
     setLoggingOut(true);
     setMobileMenuOpen(false);
+    setCmdOpen(false);
+    setCmdQuery('');
+    setGuestInfoModalOpen(false);
     try {
       await api.logout();
     } catch {
       // Transition cleanly to login screen even if session already expired
     } finally {
+      try {
+        sessionStorage.removeItem('bf_compare_selected_ids');
+      } catch {
+        // ignore storage errors
+      }
       setLoggingOut(false);
       setUser(null);
+      setStats(EMPTY_STATS);
       setProviders([]);
       setProvidersLoaded(false);
       setProvidersLoading(false);
@@ -502,6 +601,12 @@ export const App: React.FC = () => {
       setNodesLoading(false);
       setKeys([]);
       setKeysLoading(false);
+      setAutoFocusKeyInput(false);
+      setProvidersSubView(undefined);
+      setTargetModelFullId(null);
+      setTargetProviderId(null);
+      setCopiedTopUrl(false);
+      setWorkspaceVersion((v) => v + 1);
       setActiveTab('overview');
       setStage('login');
     }
@@ -901,6 +1006,7 @@ export const App: React.FC = () => {
       <main className="main-container">
         {activeTab === 'overview' ? (
           <OverviewTab
+            key={`overview-${workspaceVersion}`}
             user={user}
             stats={stats}
             providers={providers}
@@ -921,6 +1027,7 @@ export const App: React.FC = () => {
 
         {activeTab === 'models' ? (
           <ModelsTab
+            key={`models-${workspaceVersion}`}
             isAdmin={isAdmin}
             initialModelFullId={targetModelFullId}
             onInitialModelConsumed={() => setTargetModelFullId(null)}
@@ -931,6 +1038,7 @@ export const App: React.FC = () => {
 
         {activeTab === 'compare' ? (
           <CompareTab
+            key={`compare-${workspaceVersion}`}
             onOpenModel={(fullId) => {
               setTargetModelFullId(fullId);
               setActiveTab('models');
@@ -939,10 +1047,11 @@ export const App: React.FC = () => {
           />
         ) : null}
 
-        {activeTab === 'playground' ? <PlaygroundTab /> : null}
+        {activeTab === 'playground' ? <PlaygroundTab key={`pg-${workspaceVersion}`} /> : null}
 
         {activeTab === 'metrics' ? (
           <MetricsTab
+            key={`metrics-${workspaceVersion}`}
             isAdmin={isAdmin}
             onOpenModel={(fullId) => {
               setTargetModelFullId(fullId);
@@ -964,6 +1073,7 @@ export const App: React.FC = () => {
 
         {activeTab === 'keys' ? (
           <ApiKeysTab
+            key={`keys-${workspaceVersion}`}
             keys={keys}
             loading={keysLoading}
             autoFocusCreate={autoFocusKeyInput}
@@ -974,6 +1084,7 @@ export const App: React.FC = () => {
 
         {activeTab === 'providers' && isAdmin ? (
           <ProvidersTab
+            key={`providers-${workspaceVersion}`}
             providers={providers}
             nodes={nodes}
             loading={providersLoading}
@@ -992,6 +1103,7 @@ export const App: React.FC = () => {
 
         {activeTab === 'nodes' && isAdmin ? (
           <NodesTab
+            key={`nodes-${workspaceVersion}`}
             nodes={nodes}
             providers={providers}
             loading={nodesLoading}
@@ -999,12 +1111,12 @@ export const App: React.FC = () => {
           />
         ) : null}
 
-        {activeTab === 'users' && isAdmin ? <UsersTab /> : null}
+        {activeTab === 'users' && isAdmin ? <UsersTab key={`users-${workspaceVersion}`} /> : null}
 
-        {activeTab === 'logs' && isAdmin ? <LogsTab /> : null}
+        {activeTab === 'logs' && isAdmin ? <LogsTab key={`logs-${workspaceVersion}`} /> : null}
 
         {activeTab === 'backups' && isAdmin ? (
-          <BackupsTab onBackupRestored={refreshProvidersNodesAndStats} />
+          <BackupsTab onBackupRestored={handleBackupRestored} />
         ) : null}
       </main>
 
@@ -1140,7 +1252,7 @@ export const App: React.FC = () => {
           id="bifrost-mobile-nav-drawer"
           onClick={() => setMobileMenuOpen(false)}
         >
-          <div className="mobile-nav-sheet" onClick={(e) => e.stopPropagation()}>
+          <div ref={mobileSheetRef} className="mobile-nav-sheet" onClick={(e) => e.stopPropagation()}>
             <div
               style={{
                 display: 'flex',
@@ -1294,13 +1406,13 @@ export const App: React.FC = () => {
           aria-labelledby="guest-prov-modal-title"
           onClick={() => setGuestInfoModalOpen(false)}
         >
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div ref={guestModalRef} className="modal-card" onClick={(e) => e.stopPropagation()}>
             <h2 id="guest-prov-modal-title" className="card-title">
               Instalación reservada al administrador
             </h2>
             <p style={{ color: 'var(--sub)', fontSize: '0.93rem' }}>
               Solo una cuenta con rol <strong>admin</strong> puede instalar proveedores desde{' '}
-              <code className="mono">bifrost-providers</code> o registrar credenciales cifradas.
+              <code className="mono">mazzapata/providers</code> o registrar credenciales cifradas.
               Mientras tanto, puedes crear tus propias llaves internas{' '}
               <code className="mono">sk-bf-…</code>.
             </p>
