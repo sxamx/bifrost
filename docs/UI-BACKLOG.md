@@ -42,6 +42,7 @@ Registro vivo de tareas pendientes de interfaz (`panel/`) y decisiones de produc
 | `LOG-17` | `NodesTab` | Mostrar `tlsFingerprint` y `publicIpWarning` para nodos en modo `public_ip` en el alta y detalle del nodo. |
 | `LOG-13` | `UsersTab` | Soportar y mostrar claramente cuota ilimitada (`dailyTokenLimit: null`) al crear/editar y listar usuarios. |
 | `UI-16` | `UsersTab` | Añadir botón de actualización manual y/o refresco automático al recuperar foco en Usuarios e invitaciones para que los contadores de tokens consumidos reflejen el tráfico reciente sin depender de `F5`. |
+| `UI-17` | `OverviewTab` | En modo Docker (`runtimeMode === 'docker'`), mostrar un indicador informativo (p. ej. «Compilando imagen Docker en GHCR…») cuando `GET /api/system/update-status` devuelva `dockerImageBuilding === true && !updateAvailable` (`dockerImageReady === false`), manteniendo deshabilitado el botón de Watchtower hasta que la imagen esté publicada. |
 | `LOG-14` | Playground | Indicar claramente cuando un modelo está deshabilitado y añadir botón de cancelar generación en curso (`AbortController`). |
 | `LOG-15` | `BackupsTab` y `App.tsx` | Añadir nota informativa indicando que el historial del Playground no se incluye en respaldos y ejecutar refresco completo de estado en `App.tsx` tras restaurar un respaldo. |
 | `LOG-16` | Formularios | Reforzar validaciones del lado cliente antes de enviar peticiones (campos obligatorios, rangos numéricos, formatos de endpoint/URL). |
