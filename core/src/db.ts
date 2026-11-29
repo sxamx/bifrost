@@ -231,7 +231,7 @@ CREATE INDEX IF NOT EXISTS idx_playground_messages_chat_created
 
 -- Diagnóstico de calibración de cuotas adaptativas (Predicho vs Real)
 CREATE TABLE IF NOT EXISTS quota_calibration_snapshots (
-  provider_id TEXT NOT NULL,
+  provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
   granularity TEXT NOT NULL CHECK (granularity IN ('hour', 'day')),
   bucket_start INTEGER NOT NULL,
   unit TEXT NOT NULL CHECK (unit IN ('requests', 'tokens', 'none')),

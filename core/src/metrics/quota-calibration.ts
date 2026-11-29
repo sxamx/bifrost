@@ -171,11 +171,100 @@ function queryBucketActualUsage(
   return unit === 'tokens' ? Number(row.used_tokens ?? 0) : Number(row.used_requests ?? 0);
 }
 
+function verifySustainedAllKeysExhausted(
+  db: DatabaseSync,
+  providerId: string,
+  nowSec: number,
+): boolean {
+  const usableKeys = db
+    .prepare(
+      `SELECT pk.id, pk.status, pk.ratelimit_reset_at
+       FROM provider_keys pk
+       LEFT JOIN nodes n ON n.id = pk.node_id
+       WHERE pk.provider_id = ?
+         AND pk.status IN ('active', 'rate_limited')
+         AND (pk.node_id IS NULL OR n.status = 'online')`,
+    )
+    .all(providerId) as Array<{
+    id: string;
+    status: string;
+    ratelimit_reset_at: number | bigint | null;
+  }>;
+
+  if (usableKeys.length === 0) {
+    return false;
+  }
+
+  // Parse recent sustained 'quota' 429 events (ignoring short RPM 'burst' events)
+  const quotaEventKeyIds = new Set<string>();
+  let hasUnattributedQuotaEvent = false;
+  const rlCacheRow = db
+    .prepare(`SELECT payload_json FROM external_cache WHERE cache_key = ?`)
+    .get(`adaptive_rl:${providerId}`) as { payload_json: string } | undefined;
+
+  if (rlCacheRow?.payload_json) {
+    try {
+      const parsed = JSON.parse(rlCacheRow.payload_json) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (!item || typeof item !== 'object') continue;
+          const e = item as Record<string, unknown>;
+          const createdAt = Number(e.createdAt ?? 0);
+          if (!Number.isFinite(createdAt) || createdAt < nowSec - 600 || createdAt > nowSec) {
+            continue;
+          }
+          if (e.kind !== 'quota') {
+            continue;
+          }
+          const keyId =
+            typeof e.keyId === 'string' && e.keyId.length > 0
+              ? e.keyId
+              : typeof e.providerKeyId === 'string' && e.providerKeyId.length > 0
+                ? e.providerKeyId
+                : null;
+          if (keyId) {
+            quotaEventKeyIds.add(keyId);
+          } else {
+            hasUnattributedQuotaEvent = true;
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed adaptive_rl cache
+    }
+  }
+
+  for (const key of usableKeys) {
+    // Any active key or expired cooldown means the provider is NOT exhausted
+    if (key.status !== 'rate_limited') {
+      return false;
+    }
+    const resetAt =
+      key.ratelimit_reset_at !== null && key.ratelimit_reset_at !== undefined
+        ? Number(key.ratelimit_reset_at)
+        : null;
+    if (resetAt !== null && Number.isFinite(resetAt) && resetAt <= nowSec) {
+      return false;
+    }
+
+    // Require sustained quota exhaustion per key (long reset > 120s OR explicit 'quota' 429 event);
+    // short RPM bursts (<= 120s) and transient 5xx/network backoffs must NOT seal all_keys_exhausted.
+    const hasLongReset = resetAt !== null && Number.isFinite(resetAt) && resetAt > nowSec + 120;
+    const hasQuotaEvent = hasUnattributedQuotaEvent || quotaEventKeyIds.has(key.id);
+    if (!hasLongReset && !hasQuotaEvent) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 function recordProviderCalibrationSnapshot(
   db: DatabaseSync,
   provQuota: ProviderAdaptiveQuota,
   nowSec: number,
   exhaustedAllKeys: boolean,
+  preventInferredInsertFreeze = false,
 ): void {
   const safeNowSec = Number.isFinite(nowSec) ? Math.floor(nowSec) : Math.floor(Date.now() / 1000);
 
@@ -196,14 +285,24 @@ function recordProviderCalibrationSnapshot(
         ? Math.max(0, Math.round(provQuota.effectiveLimit))
         : null;
 
-    if (exhaustedAllKeys) {
-      // Prevent hindsight bias: if the row already exists and current confidence is inferred
-      // (possibly learned from this very 429), keep existing predicted_limit untouched.
-      const freezeExpr =
-        provQuota.confidence === 'inferred'
-          ? 'quota_calibration_snapshots.predicted_limit'
-          : 'COALESCE(quota_calibration_snapshots.predicted_limit, excluded.predicted_limit)';
+    // Prevent hindsight bias: when called from a 429 exhaustion path and effectiveLimit
+    // is derived from or lowered by 429 inference (even when Retry-After/ratelimit_remaining=0
+    // marks confidence as 'header_exact'), never freeze that brand-new inferred ceiling as
+    // predicted_limit on INSERT or UPDATE.
+    const effectiveLimitFromInference =
+      provQuota.confidence === 'inferred' ||
+      provQuota.adaptiveAdjusted ||
+      (provQuota.inferredLimit !== null &&
+        provQuota.effectiveLimit !== null &&
+        (provQuota.configuredLimit === null ||
+          provQuota.effectiveLimit < provQuota.configuredLimit));
+    const avoidInferredFreeze = preventInferredInsertFreeze && effectiveLimitFromInference;
+    const insertPredictedLimit = avoidInferredFreeze ? null : predictedForGranularity;
+    const freezeExpr = avoidInferredFreeze
+      ? 'quota_calibration_snapshots.predicted_limit'
+      : 'COALESCE(quota_calibration_snapshots.predicted_limit, excluded.predicted_limit)';
 
+    if (exhaustedAllKeys) {
       db.prepare(
         `INSERT INTO quota_calibration_snapshots (
            provider_id, granularity, bucket_start, unit,
@@ -212,7 +311,11 @@ function recordProviderCalibrationSnapshot(
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
          ON CONFLICT(provider_id, granularity, bucket_start) DO UPDATE SET
            unit = excluded.unit,
-           predicted_limit = ${freezeExpr},
+           predicted_limit = CASE
+             WHEN quota_calibration_snapshots.all_keys_exhausted = 1
+               THEN quota_calibration_snapshots.predicted_limit
+             ELSE ${freezeExpr}
+           END,
            latest_predicted_limit = excluded.latest_predicted_limit,
            confidence = excluded.confidence,
            usable_keys_count = excluded.usable_keys_count,
@@ -229,7 +332,7 @@ function recordProviderCalibrationSnapshot(
         granularity,
         bucketStart,
         provQuota.unit,
-        predictedForGranularity,
+        insertPredictedLimit,
         predictedForGranularity,
         provQuota.confidence,
         provQuota.usableKeysCount,
@@ -247,7 +350,11 @@ function recordProviderCalibrationSnapshot(
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?)
          ON CONFLICT(provider_id, granularity, bucket_start) DO UPDATE SET
            unit = excluded.unit,
-           predicted_limit = COALESCE(quota_calibration_snapshots.predicted_limit, excluded.predicted_limit),
+           predicted_limit = CASE
+             WHEN quota_calibration_snapshots.all_keys_exhausted = 1
+               THEN quota_calibration_snapshots.predicted_limit
+             ELSE ${freezeExpr}
+           END,
            latest_predicted_limit = excluded.latest_predicted_limit,
            confidence = excluded.confidence,
            usable_keys_count = excluded.usable_keys_count,
@@ -258,7 +365,7 @@ function recordProviderCalibrationSnapshot(
         granularity,
         bucketStart,
         provQuota.unit,
-        predictedForGranularity,
+        insertPredictedLimit,
         predictedForGranularity,
         provQuota.confidence,
         provQuota.usableKeysCount,
@@ -283,7 +390,17 @@ export function recordQuotaCalibrationObservation(
     const provQuota = adaptive.providers.find((p) => p.providerId === providerId);
     if (!provQuota) return;
 
-    recordProviderCalibrationSnapshot(db, provQuota, nowSec, Boolean(options.exhaustedAllKeys));
+    const requestedExhausted = Boolean(options.exhaustedAllKeys);
+    const verifiedExhausted =
+      requestedExhausted && verifySustainedAllKeysExhausted(db, providerId, nowSec);
+
+    recordProviderCalibrationSnapshot(
+      db,
+      provQuota,
+      nowSec,
+      verifiedExhausted,
+      requestedExhausted,
+    );
   } catch {
     // Fail-safe: never interfere with request routing or surface SQLITE_BUSY errors
   }

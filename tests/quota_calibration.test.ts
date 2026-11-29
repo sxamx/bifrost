@@ -1005,5 +1005,281 @@ describe('Issue #116: Developer/Admin Quota Calibration Diagnostics (Predicted v
         });
       });
     });
+
+    it('cascades DELETE FROM providers to quota_calibration_snapshots (no orphan rows)', () => {
+      const db = openDatabase(':memory:');
+      const nowSec = Math.floor(Date.UTC(2026, 10, 28, 12, 0, 0) / 1000);
+      try {
+        const manifest = buildManifest({ id: 'cascade-prov', name: 'Cascade Provider' });
+        db.prepare(
+          `INSERT INTO providers (id, name, package_type, models_source, schema_json, enabled, created_at)
+           VALUES (?, ?, 'official-json', 'static', ?, 1, ?)`,
+        ).run(manifest.id, manifest.name, JSON.stringify(manifest), nowSec - 3600);
+        db.prepare(
+          `INSERT INTO provider_keys (id, provider_id, label, encrypted_secret, last4, daily_quota_limit, status, created_at)
+           VALUES (?, ?, 'Key 1', ?, '1234', 100, 'active', ?)`,
+        ).run(randomUUID(), manifest.id, encryptSecret('sec-1234', randomBytes(32)), nowSec - 3600);
+
+        recordQuotaCalibrationObservation(db, {
+          providerId: manifest.id,
+          nowSec,
+          exhaustedAllKeys: false,
+        });
+
+        const beforeCount = (
+          db
+            .prepare(`SELECT COUNT(*) AS cnt FROM quota_calibration_snapshots WHERE provider_id = ?`)
+            .get(manifest.id) as { cnt: number | bigint }
+        ).cnt;
+        assert.ok(Number(beforeCount) >= 1);
+
+        db.prepare(`DELETE FROM providers WHERE id = ?`).run(manifest.id);
+
+        const afterCount = (
+          db
+            .prepare(`SELECT COUNT(*) AS cnt FROM quota_calibration_snapshots WHERE provider_id = ?`)
+            .get(manifest.id) as { cnt: number | bigint }
+        ).cnt;
+        assert.equal(Number(afterCount), 0);
+      } finally {
+        db.close();
+      }
+    });
+
+    it('prevents hindsight bias on brand-new bucket INSERT when confidence is inferred from the current 429', () => {
+      const db = openDatabase(':memory:');
+      const day0 = Math.floor(Date.UTC(2026, 10, 28, 0, 0, 0) / 1000);
+      const nowSec = day0 + 3600;
+      try {
+        const userId = randomUUID();
+        db.prepare(
+          `INSERT INTO users (id, username, password_hash, role, created_at)
+           VALUES (?, 'admin', 'hash', 'admin', ?)`,
+        ).run(userId, day0 - 86400);
+
+        const manifest = buildManifest({
+          id: 'inferred-first-prov',
+          name: 'Inferred First 429 Provider',
+          rateLimitKind: 'requests',
+          rateLimitWindows: ['day'],
+        });
+        db.prepare(
+          `INSERT INTO providers (id, name, package_type, models_source, schema_json, enabled, created_at)
+           VALUES (?, ?, 'official-json', 'static', ?, 1, ?)`,
+        ).run(manifest.id, manifest.name, JSON.stringify(manifest), day0 - 86400);
+
+        const keyId = randomUUID();
+        // No daily_quota_limit configured -> confidence will become 'inferred' after 429
+        db.prepare(
+          `INSERT INTO provider_keys (id, provider_id, label, encrypted_secret, last4, daily_quota_limit, ratelimit_remaining, ratelimit_reset_at, status, created_at)
+           VALUES (?, ?, 'Inferred Key', ?, '9999', NULL, 0, ?, 'rate_limited', ?)`,
+        ).run(keyId, manifest.id, encryptSecret('sec-9999', randomBytes(32)), nowSec + 86400, day0 - 86400);
+
+        // 20 prior requests in today's bucket, but NO calibration snapshot exists yet
+        const insertUsage = db.prepare(
+          `INSERT INTO usage_logs (
+             user_id, provider_id, provider_key_id, model_full_id,
+             prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens,
+             duration_ms, status, created_at
+           ) VALUES (?, ?, ?, 'inferred-first-prov/cal-model', 10, 10, 0, 0, 50, 'ok', ?)`,
+        );
+        for (let i = 0; i < 20; i++) {
+          insertUsage.run(userId, manifest.id, keyId, nowSec - 60);
+        }
+
+        // Simulate recordRateLimitEvent having just written an inferred 429 ceiling of 20
+        db.prepare(
+          `INSERT INTO external_cache (cache_key, payload_json, etag, fetched_at)
+           VALUES (?, ?, NULL, ?)`,
+        ).run(
+          `adaptive_rl:${manifest.id}`,
+          JSON.stringify([
+            {
+              keyId,
+              kind: 'quota',
+              windowSeconds: 86400,
+              windowHint: 'day',
+              observedTokens: 400,
+              observedRequests: 20,
+              resetDeltaSec: 86400,
+              createdAt: nowSec,
+            },
+          ]),
+          nowSec,
+        );
+
+        // Trigger exhaustion observation on brand-new bucket (INSERT path)
+        recordQuotaCalibrationObservation(db, {
+          providerId: manifest.id,
+          nowSec,
+          exhaustedAllKeys: true,
+        });
+
+        const report = getQuotaCalibrationReport(db, {
+          nowSec,
+          providerId: manifest.id,
+          granularity: 'day',
+          range: '7d',
+        });
+        const bucket = report.providers[0]!.buckets[0]!;
+        assert.equal(bucket.allKeysExhausted, true);
+        assert.equal(bucket.exhaustedUsed, 20);
+        // Must NOT cheat by freezing predictedLimit=20 from the 429 that just fired!
+        assert.equal(bucket.predictedLimit, null);
+        assert.equal(bucket.latestPredictedLimit, 20);
+        assert.equal(bucket.status, 'neutral');
+      } finally {
+        db.close();
+      }
+    });
+
+    it('does NOT seal all_keys_exhausted on short RPM bursts (Retry-After <= 120s), mixed 502+429 failures, or when active keys remain', () => {
+      const db = openDatabase(':memory:');
+      const day0 = Math.floor(Date.UTC(2026, 10, 28, 0, 0, 0) / 1000);
+      const nowSec = day0 + 7200;
+      try {
+        // Case 1: Single key hit short RPM burst (Retry-After: 60s, kind='burst')
+        const burstManifest = buildManifest({ id: 'burst-prov', name: 'Burst Provider' });
+        db.prepare(
+          `INSERT INTO providers (id, name, package_type, models_source, schema_json, enabled, created_at)
+           VALUES (?, ?, 'official-json', 'static', ?, 1, ?)`,
+        ).run(burstManifest.id, burstManifest.name, JSON.stringify(burstManifest), day0 - 3600);
+        const burstKeyId = randomUUID();
+        db.prepare(
+          `INSERT INTO provider_keys (id, provider_id, label, encrypted_secret, last4, daily_quota_limit, ratelimit_remaining, ratelimit_reset_at, status, created_at)
+           VALUES (?, ?, 'Burst Key', ?, '1111', 100, 0, ?, 'rate_limited', ?)`,
+        ).run(burstKeyId, burstManifest.id, encryptSecret('sec-1111', randomBytes(32)), nowSec + 60, day0 - 3600);
+        db.prepare(
+          `INSERT INTO external_cache (cache_key, payload_json, etag, fetched_at)
+           VALUES (?, ?, NULL, ?)`,
+        ).run(
+          `adaptive_rl:${burstManifest.id}`,
+          JSON.stringify([
+            {
+              keyId: burstKeyId,
+              kind: 'burst',
+              windowSeconds: 60,
+              observedTokens: 0,
+              observedRequests: 1,
+              resetDeltaSec: 60,
+              createdAt: nowSec,
+            },
+          ]),
+          nowSec,
+        );
+
+        recordQuotaCalibrationObservation(db, {
+          providerId: burstManifest.id,
+          nowSec,
+          exhaustedAllKeys: true,
+        });
+
+        const burstReport = getQuotaCalibrationReport(db, {
+          nowSec,
+          providerId: burstManifest.id,
+          granularity: 'day',
+          range: '7d',
+        });
+        assert.equal(burstReport.providers[0]!.buckets[0]!.allKeysExhausted, false);
+        assert.equal(burstReport.providers[0]!.buckets[0]!.status, 'neutral');
+
+        // Case 2: Mixed failure — Key 1 had transient 502 (60s backoff, no quota 429), Key 2 hit 429 (86400s)
+        const mixedManifest = buildManifest({ id: 'mixed-prov', name: 'Mixed Failure Provider' });
+        db.prepare(
+          `INSERT INTO providers (id, name, package_type, models_source, schema_json, enabled, created_at)
+           VALUES (?, ?, 'official-json', 'static', ?, 1, ?)`,
+        ).run(mixedManifest.id, mixedManifest.name, JSON.stringify(mixedManifest), day0 - 3600);
+        const k502 = randomUUID();
+        const k429 = randomUUID();
+        db.prepare(
+          `INSERT INTO provider_keys (id, provider_id, label, encrypted_secret, last4, daily_quota_limit, ratelimit_remaining, ratelimit_reset_at, status, created_at)
+           VALUES (?, ?, 'K502', ?, '2222', 100, 0, ?, 'rate_limited', ?),
+                  (?, ?, 'K429', ?, '3333', 100, 0, ?, 'rate_limited', ?)`,
+        ).run(
+          k502,
+          mixedManifest.id,
+          encryptSecret('sec-2222', randomBytes(32)),
+          nowSec + 60,
+          day0 - 3600,
+          k429,
+          mixedManifest.id,
+          encryptSecret('sec-3333', randomBytes(32)),
+          nowSec + 86400,
+          day0 - 3600,
+        );
+        db.prepare(
+          `INSERT INTO external_cache (cache_key, payload_json, etag, fetched_at)
+           VALUES (?, ?, NULL, ?)`,
+        ).run(
+          `adaptive_rl:${mixedManifest.id}`,
+          JSON.stringify([
+            {
+              keyId: k429,
+              kind: 'quota',
+              windowSeconds: 86400,
+              observedTokens: 0,
+              observedRequests: 50,
+              resetDeltaSec: 86400,
+              createdAt: nowSec,
+            },
+          ]),
+          nowSec,
+        );
+
+        recordQuotaCalibrationObservation(db, {
+          providerId: mixedManifest.id,
+          nowSec,
+          exhaustedAllKeys: true,
+        });
+
+        const mixedReport = getQuotaCalibrationReport(db, {
+          nowSec,
+          providerId: mixedManifest.id,
+          granularity: 'day',
+          range: '7d',
+        });
+        assert.equal(mixedReport.providers[0]!.buckets[0]!.allKeysExhausted, false);
+        assert.equal(mixedReport.providers[0]!.buckets[0]!.status, 'neutral');
+
+        // Case 3: Active key still available in DB -> must NOT seal exhaustion
+        const partialManifest = buildManifest({ id: 'partial-prov', name: 'Partial Exhaustion Provider' });
+        db.prepare(
+          `INSERT INTO providers (id, name, package_type, models_source, schema_json, enabled, created_at)
+           VALUES (?, ?, 'official-json', 'static', ?, 1, ?)`,
+        ).run(partialManifest.id, partialManifest.name, JSON.stringify(partialManifest), day0 - 3600);
+        db.prepare(
+          `INSERT INTO provider_keys (id, provider_id, label, encrypted_secret, last4, daily_quota_limit, ratelimit_remaining, ratelimit_reset_at, status, created_at)
+           VALUES (?, ?, 'Exhausted Key', ?, '4444', 100, 0, ?, 'rate_limited', ?),
+                  (?, ?, 'Still Active Key', ?, '5555', 100, NULL, NULL, 'active', ?)`,
+        ).run(
+          randomUUID(),
+          partialManifest.id,
+          encryptSecret('sec-4444', randomBytes(32)),
+          nowSec + 86400,
+          day0 - 3600,
+          randomUUID(),
+          partialManifest.id,
+          encryptSecret('sec-5555', randomBytes(32)),
+          day0 - 3600,
+        );
+
+        recordQuotaCalibrationObservation(db, {
+          providerId: partialManifest.id,
+          nowSec,
+          exhaustedAllKeys: true,
+        });
+
+        const partialReport = getQuotaCalibrationReport(db, {
+          nowSec,
+          providerId: partialManifest.id,
+          granularity: 'day',
+          range: '7d',
+        });
+        assert.equal(partialReport.providers[0]!.buckets[0]!.allKeysExhausted, false);
+        assert.equal(partialReport.providers[0]!.buckets[0]!.status, 'neutral');
+      } finally {
+        db.close();
+      }
+    });
   });
 });
