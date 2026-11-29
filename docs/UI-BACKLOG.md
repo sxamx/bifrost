@@ -29,6 +29,7 @@ Registro vivo de tareas pendientes de interfaz (`panel/`) y decisiones de produc
 | `SEC-13` | Enlaces externos | Implementar y aplicar un helper `safeExternalHref` para validar URLs externas (`http:`/`https:`) provenientes de manifiestos y metadatos antes de renderizar enlaces `href`. |
 | `BF-02` | Actualización de manifiestos | Mostrar diálogo de confirmación explícita al actualizar un manifiesto instalado cuando el cambio altere campos sensibles (`baseUrl`, `auth` o `sourceId`). |
 | `BF-07` | `BackupsTab` | Añadir campo de reautenticación de contraseña de administrador al exportar respaldos que incluyan claves/credenciales cifradas. |
+| `UI-15` | `PlaygroundTab`, `UsersTab`, `ApiKeysTab`, `NodesTab` | Corregir el `useEffect` de cierre con `Escape` en los modales de confirmación/edición: actualmente incluye el estado `busy`/`saving`/`deleting` en sus dependencias y ejecuta `set*ModalError(null)`, borrando al instante cualquier error de API al finalizar la petición. Separar la limpieza del error a la apertura del modal para que los errores (p. ej. `403`, `400`, `500`) permanezcan visibles. |
 
 ---
 
@@ -40,6 +41,7 @@ Registro vivo de tareas pendientes de interfaz (`panel/`) y decisiones de produc
 | `LOG-12` | Cuotas / `OverviewTab` | Mostrar de forma explícita `00:00 UTC` en reinicios diarios y `Sin límite fijo` cuando no exista techo configurado/inferido. |
 | `LOG-17` | `NodesTab` | Mostrar `tlsFingerprint` y `publicIpWarning` para nodos en modo `public_ip` en el alta y detalle del nodo. |
 | `LOG-13` | `UsersTab` | Soportar y mostrar claramente cuota ilimitada (`dailyTokenLimit: null`) al crear/editar y listar usuarios. |
+| `UI-16` | `UsersTab` | Añadir botón de actualización manual y/o refresco automático al recuperar foco en Usuarios e invitaciones para que los contadores de tokens consumidos reflejen el tráfico reciente sin depender de `F5`. |
 | `LOG-14` | Playground | Indicar claramente cuando un modelo está deshabilitado y añadir botón de cancelar generación en curso (`AbortController`). |
 | `LOG-15` | `BackupsTab` y `App.tsx` | Añadir nota informativa indicando que el historial del Playground no se incluye en respaldos y ejecutar refresco completo de estado en `App.tsx` tras restaurar un respaldo. |
 | `LOG-16` | Formularios | Reforzar validaciones del lado cliente antes de enviar peticiones (campos obligatorios, rangos numéricos, formatos de endpoint/URL). |

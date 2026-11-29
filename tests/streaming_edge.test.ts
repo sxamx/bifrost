@@ -1334,4 +1334,305 @@ describe('Ola 3 — Streaming SSE edge cases, anti-crash Node 24, selective fall
       db.close();
     }
   });
+
+  it('forwards inline 4xx client SSE errors (e.g. multimodal 400) redacted without poisoning healthy keys or wasting failover', async () => {
+    const db = openDatabase(':memory:');
+    const masterKey = randomBytes(32);
+    const registry = new DrainingRegistry();
+    const clockMs = Date.UTC(2026, 10, 28, 20, 0, 0);
+    const nowSec = Math.floor(clockMs / 1000);
+    const secret1 = 'nvapi-secret-key-one-9876543210';
+    const secret2 = 'nvapi-secret-key-two-1234567890';
+
+    try {
+      const fix = await seedRouterFixture({
+        db,
+        masterKey,
+        nowSec,
+        keys: [
+          { id: 'k-nim-1', label: 'Key 1', secret: secret1 },
+          { id: 'k-nim-2', label: 'Key 2', secret: secret2 },
+        ],
+      });
+
+      let upstreamCalls = 0;
+      const res = await executeChatCompletions({
+        db,
+        masterKey,
+        registry,
+        fetchImpl: async () => {
+          upstreamCalls += 1;
+          const sse =
+            `data: ${JSON.stringify({
+              error: {
+                message: `Received multimodal data but multimodal processing is not enabled (echoed ${secret1}).`,
+                type: 'invalid_request_error',
+                code: 400,
+              },
+            })}\n\n`;
+          return new Response(sse, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          });
+        },
+        now: () => clockMs,
+        userId: fix.userId,
+        internalApiKeyId: fix.internalKeyId,
+        modelFullId: fix.modelFullId,
+        modelId: fix.modelId,
+        providerRow: fix.providerRow,
+        requestBody: {
+          model: fix.modelFullId,
+          stream: true,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: 'Describe this image' },
+                { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } },
+              ],
+            },
+          ],
+        },
+      });
+
+      assert.equal(res.status, 200);
+      const bodyText = await res.text();
+
+      // Must NOT fail over to key 2
+      assert.equal(upstreamCalls, 1);
+
+      // Must forward the real upstream client error (with raw secret redacted) + [DONE]
+      assert.ok(bodyText.includes('Received multimodal data but multimodal processing is not enabled'));
+      assert.ok(!bodyText.includes(secret1), 'Raw upstream secret must be redacted from forwarded SSE error');
+      assert.ok(bodyText.includes('"type":"invalid_request_error"'));
+      assert.ok(bodyText.includes('"code":400'));
+      assert.ok(bodyText.includes('data: [DONE]'));
+
+      // Both keys MUST remain active with no last_error and no cooldown
+      const keyRows = db
+        .prepare(`SELECT id, status, last_error, ratelimit_reset_at FROM provider_keys ORDER BY id ASC`)
+        .all() as Array<{
+        id: string;
+        status: string;
+        last_error: string | null;
+        ratelimit_reset_at: number | null;
+      }>;
+      assert.equal(keyRows.length, 2);
+      for (const kr of keyRows) {
+        assert.equal(kr.status, 'active', `Key ${kr.id} must remain active on 400 client SSE error`);
+        assert.equal(kr.last_error, null);
+        assert.equal(kr.ratelimit_reset_at, null);
+      }
+
+      // Usage log recorded cleanly as error/upstream, and system_logs recorded warn (not failover error)
+      const usageRow = db
+        .prepare(`SELECT prompt_tokens, completion_tokens, status, error_type FROM usage_logs`)
+        .get() as {
+        prompt_tokens: number;
+        completion_tokens: number;
+        status: string;
+        error_type: string | null;
+      };
+      assert.equal(usageRow.status, 'error');
+      assert.equal(usageRow.error_type, 'upstream');
+      assert.equal(usageRow.prompt_tokens, 0);
+      assert.equal(usageRow.completion_tokens, 0);
+
+      const sysLog = db
+        .prepare(`SELECT level, category, message FROM system_logs ORDER BY id DESC LIMIT 1`)
+        .get() as { level: string; category: string; message: string };
+      assert.equal(sysLog.level, 'warn');
+      assert.equal(sysLog.category, 'system');
+      assert.ok(!sysLog.message.includes(secret1));
+    } finally {
+      db.close();
+    }
+  });
+
+  it('still marks key failed and fails over when inline SSE error is 429, 5xx, or 401/invalid_api_key', async () => {
+    const db = openDatabase(':memory:');
+    const masterKey = randomBytes(32);
+    const registry = new DrainingRegistry();
+    const clockMs = Date.UTC(2026, 10, 28, 20, 5, 0);
+    const nowSec = Math.floor(clockMs / 1000);
+
+    try {
+      const fix = await seedRouterFixture({
+        db,
+        masterKey,
+        nowSec,
+        keys: [
+          { id: 'k-rl-1', label: 'Key 1', secret: 'sk-key-one-1111111111' },
+          { id: 'k-rl-2', label: 'Key 2', secret: 'sk-key-two-2222222222' },
+          { id: 'k-rl-3', label: 'Key 3', secret: 'sk-key-three-3333333333' },
+          { id: 'k-rl-4', label: 'Key 4', secret: 'sk-key-four-4444444444' },
+        ],
+      });
+
+      let calls = 0;
+      const res = await executeChatCompletions({
+        db,
+        masterKey,
+        registry,
+        fetchImpl: async () => {
+          calls += 1;
+          if (calls === 1) {
+            const rlSse = `data: ${JSON.stringify({
+              error: { message: 'Rate limit exceeded', type: 'rate_limit_error', code: 429 },
+            })}\n\n`;
+            return new Response(rlSse, {
+              status: 200,
+              headers: { 'Content-Type': 'text/event-stream' },
+            });
+          }
+          if (calls === 2) {
+            const srvSse = `data: ${JSON.stringify({
+              error: { message: 'Internal upstream failure', type: 'server_error', code: 500 },
+            })}\n\n`;
+            return new Response(srvSse, {
+              status: 200,
+              headers: { 'Content-Type': 'text/event-stream' },
+            });
+          }
+          if (calls === 3) {
+            const authSse = `data: ${JSON.stringify({
+              error: {
+                message: 'Invalid API key',
+                type: 'authentication_error',
+                code: 'invalid_api_key',
+              },
+            })}\n\n`;
+            return new Response(authSse, {
+              status: 200,
+              headers: { 'Content-Type': 'text/event-stream' },
+            });
+          }
+          const okSse =
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Recovered!' }, finish_reason: 'stop' }] })}\n\n` +
+            `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 15, completion_tokens: 5 } })}\n\n` +
+            `data: [DONE]\n\n`;
+          return new Response(okSse, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          });
+        },
+        now: () => clockMs,
+        userId: fix.userId,
+        modelFullId: fix.modelFullId,
+        modelId: fix.modelId,
+        providerRow: fix.providerRow,
+        requestBody: {
+          model: fix.modelFullId,
+          stream: true,
+          messages: [{ role: 'user', content: 'Retry on 429, 500, and 401' }],
+        },
+      });
+
+      assert.equal(res.status, 200);
+      const bodyText = await res.text();
+      assert.equal(calls, 4);
+      assert.ok(bodyText.includes('Recovered!'));
+
+      const statuses = new Map(
+        (
+          db
+            .prepare(`SELECT id, status FROM provider_keys ORDER BY id ASC`)
+            .all() as Array<{ id: string; status: string }>
+        ).map((r) => [r.id, r.status]),
+      );
+      assert.equal(statuses.get('k-rl-1'), 'rate_limited');
+      assert.equal(statuses.get('k-rl-2'), 'rate_limited');
+      assert.equal(statuses.get('k-rl-3'), 'rate_limited');
+      assert.equal(statuses.get('k-rl-4'), 'active');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('logs a redacted diagnostic warning to stderr when safeRecordUsageLog encounters a SQLite FK failure without crashing', async () => {
+    const db = openDatabase(':memory:');
+    const masterKey = randomBytes(32);
+    const registry = new DrainingRegistry();
+    const clockMs = Date.UTC(2026, 10, 28, 20, 10, 0);
+    const nowSec = Math.floor(clockMs / 1000);
+
+    const capturedStderr: string[] = [];
+    const origStderrWrite = process.stderr.write.bind(process.stderr);
+    (process.stderr as { write: typeof process.stderr.write }).write = ((chunk: unknown) => {
+      capturedStderr.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+
+    try {
+      const fix = await seedRouterFixture({ db, masterKey, nowSec });
+
+      const res = await executeChatCompletions({
+        db,
+        masterKey,
+        registry,
+        fetchImpl: async () => {
+          // Simulate user deleted mid-request so INSERT INTO usage_logs fails FK constraint
+          db.prepare(`DELETE FROM users WHERE id = ?`).run(fix.userId);
+          return new Response(
+            JSON.stringify({
+              choices: [{ index: 0, message: { role: 'assistant', content: 'Still alive' }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 10, completion_tokens: 5 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        },
+        now: () => clockMs,
+        userId: fix.userId,
+        modelFullId: fix.modelFullId,
+        modelId: fix.modelId,
+        providerRow: fix.providerRow,
+        requestBody: {
+          model: fix.modelFullId,
+          stream: false,
+          messages: [{ role: 'user', content: 'Hi' }],
+        },
+      });
+
+      assert.equal(res.status, 200);
+      const stderrText = capturedStderr.join('');
+      assert.ok(
+        stderrText.includes('Failed to persist usage_logs entry'),
+        `Expected diagnostic warning on stderr, got: ${stderrText}`,
+      );
+
+      // Even if process.stderr.write throws synchronously (e.g. EPIPE), safeRecordUsageLog must never crash
+      (process.stderr as { write: typeof process.stderr.write }).write = (() => {
+        throw new Error('EPIPE');
+      }) as typeof process.stderr.write;
+
+      const resWithBrokenStderr = await executeChatCompletions({
+        db,
+        masterKey,
+        registry,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              choices: [{ index: 0, message: { role: 'assistant', content: 'Still alive' }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 10, completion_tokens: 5 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        now: () => clockMs,
+        userId: fix.userId,
+        modelFullId: fix.modelFullId,
+        modelId: fix.modelId,
+        providerRow: fix.providerRow,
+        requestBody: {
+          model: fix.modelFullId,
+          stream: false,
+          messages: [{ role: 'user', content: 'Hi again' }],
+        },
+      });
+      assert.equal(resWithBrokenStderr.status, 200);
+    } finally {
+      (process.stderr as { write: typeof process.stderr.write }).write = origStderrWrite;
+      db.close();
+    }
+  });
 });

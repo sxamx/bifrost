@@ -16,6 +16,8 @@ services:
       DATA_DIR: /data
       PANEL_DIST_DIR: /app/panel/dist
       BIFROST_RUNTIME: docker
+      BIFROST_TRUST_PROXY: "${BIFROST_TRUST_PROXY:-false}"
+      BIFROST_COOKIE_SECURE: "${BIFROST_COOKIE_SECURE:-false}"
       BIFROST_MASTER_KEY: "${BIFROST_MASTER_KEY:-}"
       BIFROST_MARKETPLACE_URL: "${BIFROST_MARKETPLACE_URL:-https://raw.githubusercontent.com/mazzapata/providers/main/index.json}"
       BIFROST_WATCHTOWER_URL: "${BIFROST_WATCHTOWER_URL:-}"

@@ -452,6 +452,104 @@ describe('Ola 2 — Reverse Proxy HTTPS (Caddy), Secure Cookies, CSRF & Security
     }
   });
 
+  it('allows browser-verified Sec-Fetch-Site: same-origin HTTPS requests behind a TLS proxy even when trustProxy=false, while blocking forged/mismatched origins', async () => {
+    const tmpDir = makeTempDir();
+    let db: ReturnType<typeof openDatabase> | null = null;
+    try {
+      const { key: masterKey } = resolveMasterKey({ dataDir: tmpDir, envMasterKey: undefined });
+      db = openDatabase(path.join(tmpDir, 'bifrost.db'));
+      const app = createApp({ db, masterKey, trustProxy: false });
+      const { adminCookie } = await setupAdminAndGuest(app, db);
+
+      // Legitimate TLS-terminated proxy request (e.g. DuckDNS / Nginx / Cloudflare Tunnel)
+      // where browser sends Sec-Fetch-Site: same-origin + https://<same-host>
+      const legitTlsProxy = await app.request('http://127.0.0.1:8080/api/keys', {
+        method: 'POST',
+        headers: {
+          Cookie: adminCookie,
+          Host: 'panel.example.com',
+          Origin: 'https://panel.example.com',
+          'Sec-Fetch-Site': 'same-origin',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ name: 'TLS Proxy Same-Origin Key' }),
+      });
+      assert.equal(legitTlsProxy.status, 201);
+
+      // Without Sec-Fetch-Site: same-origin -> still 403 when trustProxy=false
+      const missingFetchMeta = await app.request('http://127.0.0.1:8080/api/keys', {
+        method: 'POST',
+        headers: {
+          Cookie: adminCookie,
+          Host: 'panel.example.com',
+          Origin: 'https://panel.example.com',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ name: 'Missing Sec-Fetch-Site' }),
+      });
+      assert.equal(missingFetchMeta.status, 403);
+
+      // Cross-scheme http->https sends Sec-Fetch-Site: same-site -> 403
+      const sameSiteBlocked = await app.request('http://127.0.0.1:8080/api/keys', {
+        method: 'POST',
+        headers: {
+          Cookie: adminCookie,
+          Host: 'panel.example.com',
+          Origin: 'https://panel.example.com',
+          'Sec-Fetch-Site': 'same-site',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ name: 'Same-Site Should Fail' }),
+      });
+      assert.equal(sameSiteBlocked.status, 403);
+
+      // Different host with Sec-Fetch-Site: same-origin -> 403
+      const wrongHost = await app.request('http://127.0.0.1:8080/api/keys', {
+        method: 'POST',
+        headers: {
+          Cookie: adminCookie,
+          Host: 'panel.example.com',
+          Origin: 'https://evil.example.com',
+          'Sec-Fetch-Site': 'same-origin',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ name: 'Wrong Host Should Fail' }),
+      });
+      assert.equal(wrongHost.status, 403);
+
+      // Origin: null with Sec-Fetch-Site: same-origin -> 403
+      const nullOrigin = await app.request('http://127.0.0.1:8080/api/keys', {
+        method: 'POST',
+        headers: {
+          Cookie: adminCookie,
+          Host: 'panel.example.com',
+          Origin: 'null',
+          'Sec-Fetch-Site': 'same-origin',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ name: 'Null Origin Should Fail' }),
+      });
+      assert.equal(nullOrigin.status, 403);
+
+      // Scheme downgrade http Origin against https request -> 403
+      const schemeDowngrade = await app.request('https://panel.example.com/api/keys', {
+        method: 'POST',
+        headers: {
+          Cookie: adminCookie,
+          Host: 'panel.example.com',
+          Origin: 'http://panel.example.com',
+          'Sec-Fetch-Site': 'same-origin',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ name: 'Downgrade Should Fail' }),
+      });
+      assert.equal(schemeDowngrade.status, 403);
+    } finally {
+      db?.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('sets global HTTP security headers without overwriting stricter SVG CSP on /api/logos/:slug?format=svg', async () => {
     const tmpDir = makeTempDir();
     try {

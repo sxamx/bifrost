@@ -785,16 +785,45 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
 
     const originHeader = c.req.header('origin')?.trim();
     if (originHeader) {
-      let normalizedOrigin: string | null = null;
+      let parsedOrigin: URL | null = null;
       try {
         const parsed = new URL(originHeader);
-        normalizedOrigin = parsed.origin === 'null' ? null : parsed.origin;
+        if (parsed.origin !== 'null') {
+          parsedOrigin = parsed;
+        }
       } catch {
-        normalizedOrigin = null;
+        parsedOrigin = null;
       }
 
       const effectiveOrigin = resolveEffectiveOrigin(c, isTrustProxy());
-      if (!normalizedOrigin || !effectiveOrigin || normalizedOrigin !== effectiveOrigin) {
+      let parsedEffective: URL | null = null;
+      if (effectiveOrigin) {
+        try {
+          parsedEffective = new URL(effectiveOrigin);
+        } catch {
+          parsedEffective = null;
+        }
+      }
+
+      const exactMatch =
+        parsedOrigin !== null &&
+        parsedEffective !== null &&
+        parsedOrigin.origin === parsedEffective.origin;
+
+      // Behind a TLS-terminating reverse proxy when BIFROST_TRUST_PROXY is still false,
+      // allow browser-verified same-origin HTTPS requests whose host matches the sanitized Host header.
+      // Fetch Metadata `Sec-Fetch-Site: same-origin` is a forbidden header that requires an identical
+      // (scheme, host, port) tuple and cannot be forged across origins or schemes (http -> https is `same-site`).
+      const tlsTerminatedSameOriginProxyMatch =
+        !isTrustProxy() &&
+        secFetchSite === 'same-origin' &&
+        parsedOrigin !== null &&
+        parsedEffective !== null &&
+        parsedOrigin.protocol === 'https:' &&
+        parsedEffective.protocol === 'http:' &&
+        parsedOrigin.host === parsedEffective.host;
+
+      if (!exactMatch && !tlsTerminatedSameOriginProxyMatch) {
         return c.json({ error: 'Cross-origin request blocked by CSRF protection.' }, 403);
       }
     }

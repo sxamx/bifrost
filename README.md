@@ -119,7 +119,36 @@ En Docker Compose pueden definirse en un archivo `.env` junto a `docker-compose.
 | `DATA_DIR` | `/data` (Docker) / `/var/lib/bifrost` (`systemd`) | Directorio persistente (`0700`) para `bifrost.db` y `master.key`. |
 | `BIFROST_MASTER_KEY` | *(vacío; usa `master.key`)* | Llave maestra opcional de 32 bytes codificada en hexadecimal (64 caracteres) o Base64. |
 | `BIFROST_MARKETPLACE_URL` | Índice oficial `mazzapata/providers` | URL del índice JSON del catálogo de proveedores. |
+| `BIFROST_TRUST_PROXY` | `false` | Actívala (`true`) cuando Bifrost corre detrás de un proxy inverso HTTPS (Nginx, Nginx Proxy Manager, Cloudflare Tunnel, Caddy, Tailscale Serve, etc.) para confiar en `X-Forwarded-Proto`, `X-Forwarded-Host` y `X-Forwarded-For` (cookies `Secure`, HSTS, rate-limiting por IP real, URLs `https://` y validación CSRF). |
+| `BIFROST_COOKIE_SECURE` | `false` | Fuerza el atributo `Secure` en la cookie de sesión incluso sin cabeceras `X-Forwarded-Proto` (útil cuando el acceso es exclusivamente HTTPS). |
 | `PANEL_DIST_DIR` | `/app/panel/dist` / `/opt/bifrost/panel/dist` | Ruta a los archivos estáticos compilados del panel web. |
+
+### Despliegue tras un proxy inverso HTTPS (Nginx, Nginx Proxy Manager, Cloudflare Tunnel, Caddy, Tailscale Serve)
+
+Si expones Bifrost en un dominio HTTPS (incluidos dominios dinámicos como DuckDNS) mediante un proxy que termina TLS y reenvía HTTP al puerto `8080`, activa `BIFROST_TRUST_PROXY=true`:
+
+1. **En Docker Compose**, añade `BIFROST_TRUST_PROXY=true` en tu archivo `.env` (junto a `docker-compose.yml`) o directamente en `environment:` del servicio `bifrost`, y aplica el cambio:
+
+```bash
+docker compose up -d
+```
+
+2. **En instalación nativa (`systemd`)**, añádelo a `/etc/default/bifrost` y reinicia el servicio (`sudo systemctl restart bifrost`).
+3. **Cabeceras del proxy:** asegúrate de reenviar `Host` y `X-Forwarded-Proto`, y de desactivar el buffering para que el streaming SSE llegue en tiempo real:
+   - **Caddy:** plantilla lista en [`deploy/Caddyfile.example`](deploy/Caddyfile.example).
+   - **Nginx Proxy Manager / Cloudflare Tunnel / Tailscale Serve:** reenvían `Host` y `X-Forwarded-Proto` automáticamente.
+   - **Nginx manual:**
+     ```nginx
+     location / {
+         proxy_pass http://127.0.0.1:8080;
+         proxy_http_version 1.1;
+         proxy_set_header Host $host;
+         proxy_set_header X-Forwarded-Proto $scheme;
+         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+         proxy_buffering off;
+         proxy_cache off;
+     }
+     ```
 
 ---
 
