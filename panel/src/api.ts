@@ -40,6 +40,7 @@ import type {
   ModelSpeedEntry,
   ModelSyncDiff,
   NodeAssignedKeyRef,
+  NodeUpdateResult,
   NullablePercentileTuple,
   OpenChartsBenchmarkBlock,
   PercentileTuple,
@@ -2970,20 +2971,31 @@ export const api = {
     });
   },
 
-  updateNode(nodeId: string): Promise<{
-    ok: boolean;
-    upToDate?: boolean;
-    message: string;
-    restarting: boolean;
-  }> {
-    return request<{
-      ok: boolean;
-      upToDate?: boolean;
-      message: string;
-      restarting: boolean;
-    }>(`/api/nodes/${encodeURIComponent(nodeId)}/update`, {
+  async updateNode(nodeId: string): Promise<NodeUpdateResult> {
+    const raw = await request<unknown>(`/api/nodes/${encodeURIComponent(nodeId)}/update`, {
       method: 'POST',
     });
+    const r = asRecord(raw);
+    const previousCommit =
+      typeof r.previousCommit === 'string' && r.previousCommit.trim().length > 0
+        ? r.previousCommit.trim()
+        : typeof r.previous_commit === 'string' && r.previous_commit.trim().length > 0
+          ? r.previous_commit.trim()
+          : null;
+    const newCommit =
+      typeof r.newCommit === 'string' && r.newCommit.trim().length > 0
+        ? r.newCommit.trim()
+        : typeof r.new_commit === 'string' && r.new_commit.trim().length > 0
+          ? r.new_commit.trim()
+          : null;
+    return {
+      ok: Boolean(r.ok),
+      ...(r.upToDate !== undefined ? { upToDate: Boolean(r.upToDate) } : {}),
+      message: typeof r.message === 'string' ? r.message : '',
+      restarting: Boolean(r.restarting),
+      previousCommit,
+      newCommit,
+    };
   },
 
   /* Playground Encrypted Chat History (HU-43, HU-43b) */

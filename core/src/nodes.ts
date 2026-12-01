@@ -17,13 +17,56 @@ import { allowLocalOfficialUpstreams } from './url-security.js';
 
 export type NodeMode = 'tailscale' | 'public_ip';
 export type NodeStatus = 'online' | 'unresponsive' | 'offline';
+export type NodeUpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'pulling'
+  | 'installing'
+  | 'building'
+  | 'restarting'
+  | 'error';
+
+export type NodeUpdateDiagnosticCode =
+  | 'legacy_shallow_git_history'
+  | 'git_dubious_ownership'
+  | 'permission_denied'
+  | 'repo_not_found'
+  | 'update_in_progress'
+  | 'update_requires_active_token'
+  | 'timeout'
+  | 'tls_fingerprint_mismatch'
+  | 'unreachable'
+  | 'npm_install_failed'
+  | 'build_failed'
+  | 'git_fetch_failed'
+  | 'git_reset_failed'
+  | 'unknown_error';
 
 export const NODE_GRACE_SECONDS = 300; // 5 minutes (HU-11c)
 export const NODE_UNRESPONSIVE_SECONDS = 120; // >120s without heartbeat -> unresponsive (HU-12)
 export const NODE_ROTATION_INTERVAL_SECONDS = 24 * 60 * 60; // 24 hours (HU-11c)
 export const DEFAULT_NODE_PORT = 9443;
 export const DEFAULT_FETCH_TIMEOUT_MS = 60_000;
+export const DEFAULT_NODE_UPDATE_TIMEOUT_MS = 180_000;
 export const DEFAULT_HEALTH_TICK_CONCURRENCY = 5;
+
+const MAX_NODE_DIAGNOSTIC_DETAILS_CHARS = 300;
+const LEGACY_SHALLOW_RECOVERY_COMMAND =
+  "sudo -u bifrost-node bash -c 'cd /opt/bifrost-node && git fetch --depth 1 origin +refs/heads/main:refs/remotes/origin/main && git reset --hard FETCH_HEAD && npm --prefix nodes ci --include=dev --ignore-scripts && npm --prefix nodes run build' && sudo systemctl restart bifrost-node";
+const DUBIOUS_OWNERSHIP_RECOVERY_COMMAND =
+  'sudo chown -R bifrost-node:bifrost-node /opt/bifrost-node && sudo systemctl restart bifrost-node';
+const PERMISSION_DENIED_RECOVERY_COMMAND =
+  'sudo chown -R bifrost-node:bifrost-node /opt/bifrost-node && sudo systemctl cat bifrost-node | grep -E "ReadWritePaths|ReadOnlyPaths" && sudo systemctl restart bifrost-node';
+
+const VALID_NODE_UPDATE_PHASES = new Set<NodeUpdatePhase>([
+  'idle',
+  'checking',
+  'pulling',
+  'installing',
+  'building',
+  'restarting',
+  'error',
+]);
 
 const DEFAULT_INSTALL_ORIGIN = 'https://raw.githubusercontent.com/sxamx/bifrost/main/nodes';
 
@@ -1129,14 +1172,362 @@ export async function fetchViaExitNode(
   });
 }
 
+export interface NodeOperationErrorDetails {
+  code?: string;
+  stage?: string | null;
+  hint?: string | null;
+  recoveryCommand?: string | null;
+  details?: string | null;
+}
+
 export class NodeOperationError extends Error {
   public readonly status: 400 | 404 | 409 | 502;
+  public readonly code?: string;
+  public readonly stage?: string | null;
+  public readonly hint?: string | null;
+  public readonly recoveryCommand?: string | null;
+  public readonly details?: string | null;
 
-  constructor(message: string, status: 400 | 404 | 409 | 502) {
+  constructor(
+    message: string,
+    status: 400 | 404 | 409 | 502,
+    meta?: NodeOperationErrorDetails,
+  ) {
     super(message);
     this.name = 'NodeOperationError';
     this.status = status;
+    if (meta) {
+      if (meta.code !== undefined) this.code = meta.code;
+      if (meta.stage !== undefined) this.stage = meta.stage;
+      if (meta.hint !== undefined) this.hint = meta.hint;
+      if (meta.recoveryCommand !== undefined) this.recoveryCommand = meta.recoveryCommand;
+      if (meta.details !== undefined) this.details = meta.details;
+    }
   }
+}
+
+export interface ClassifyNodeUpdateErrorParams {
+  nodeName: string;
+  httpStatus?: number;
+  remoteError?: string;
+  remoteCode?: string | null;
+  remoteStage?: string | null;
+  transportError?: string;
+  explicitSecrets?: ReadonlyArray<string | null | undefined>;
+}
+
+export interface ClassifiedNodeUpdateError {
+  code: NodeUpdateDiagnosticCode;
+  httpStatus: 400 | 404 | 409 | 502;
+  stage: string | null;
+  message: string;
+  hint: string | null;
+  recoveryCommand: string | null;
+  details: string | null;
+}
+
+function formatSafeDiagnosticDetails(
+  raw: string,
+  explicitSecrets?: ReadonlyArray<string | null | undefined>,
+): string | null {
+  const scrubbed = redactSecretsInText(raw, explicitSecrets)
+    .replace(/(https?:\/\/)[^@\s/]+@/gi, '$1[REDACTED]@')
+    .replace(/\r\n/g, '\n')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!scrubbed) {
+    return null;
+  }
+  if (scrubbed.length <= MAX_NODE_DIAGNOSTIC_DETAILS_CHARS) {
+    return scrubbed;
+  }
+  return `${scrubbed.slice(0, MAX_NODE_DIAGNOSTIC_DETAILS_CHARS - 1)}…`;
+}
+
+export function classifyNodeUpdateError(
+  params: ClassifyNodeUpdateErrorParams,
+): ClassifiedNodeUpdateError {
+  const nodeName = params.nodeName;
+  const rawCombined = [params.remoteError, params.transportError]
+    .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+    .join(' | ');
+  const details = formatSafeDiagnosticDetails(rawCombined, params.explicitSecrets);
+  const codeHint =
+    typeof params.remoteCode === 'string' ? params.remoteCode.trim().toLowerCase() : '';
+  const stage =
+    typeof params.remoteStage === 'string' && params.remoteStage.trim().length > 0
+      ? params.remoteStage.trim()
+      : null;
+
+  if (
+    codeHint === 'legacy_shallow_git_history' ||
+    /unrelated histories|git\s+pull\s+--ff-only/i.test(rawCombined)
+  ) {
+    return {
+      code: 'legacy_shallow_git_history',
+      httpStatus: 502,
+      stage: stage ?? 'git_pull',
+      message: `El nodo "${nodeName}" ejecuta una versión antigua del agente incompatible con clones superficiales (--depth 1) y requiere una única actualización manual en el servidor.`,
+      hint: 'Tras ejecutar este comando una sola vez en el servidor del nodo, todas las actualizaciones futuras volverán a funcionar con 1 clic desde el panel.',
+      recoveryCommand: LEGACY_SHALLOW_RECOVERY_COMMAND,
+      details,
+    };
+  }
+
+  if (codeHint === 'git_dubious_ownership' || /dubious ownership/i.test(rawCombined)) {
+    return {
+      code: 'git_dubious_ownership',
+      httpStatus: 502,
+      stage: stage ?? 'git_fetch',
+      message: `Git bloqueó la actualización del nodo "${nodeName}" por conflicto de propietario del repositorio (dubious ownership).`,
+      hint: 'Restaura la propiedad de /opt/bifrost-node al usuario bifrost-node y reinicia el servicio del nodo.',
+      recoveryCommand: DUBIOUS_OWNERSHIP_RECOVERY_COMMAND,
+      details,
+    };
+  }
+
+  if (
+    codeHint === 'permission_denied' ||
+    /\beacces\b|\beperm\b|permission denied|read-only file system|\berofs\b|access is denied/i.test(
+      rawCombined,
+    )
+  ) {
+    return {
+      code: 'permission_denied',
+      httpStatus: 502,
+      stage: stage ?? 'preflight',
+      message: `El nodo "${nodeName}" no tiene permisos de escritura suficientes en /opt/bifrost-node o en su unidad systemd para actualizarse.`,
+      hint: 'Ajusta el propietario de /opt/bifrost-node y verifica que la unidad systemd incluya /opt/bifrost-node en ReadWritePaths.',
+      recoveryCommand: PERMISSION_DENIED_RECOVERY_COMMAND,
+      details,
+    };
+  }
+
+  if (
+    codeHint === 'repo_not_found' ||
+    /repository\s*\(\.git\)\s*not found|not a git repository/i.test(rawCombined)
+  ) {
+    return {
+      code: 'repo_not_found',
+      httpStatus: 409,
+      stage: stage ?? 'preflight',
+      message: `El nodo "${nodeName}" fue instalado sin repositorio Git (.git) y no puede auto-actualizarse.`,
+      hint: 'Reinstala el agente usando install-node.sh con git disponible en el servidor para habilitar actualizaciones en 1 clic.',
+      recoveryCommand: null,
+      details,
+    };
+  }
+
+  if (
+    codeHint === 'update_in_progress' ||
+    /already in progress/i.test(rawCombined) ||
+    (params.httpStatus === 409 && !codeHint)
+  ) {
+    return {
+      code: 'update_in_progress',
+      httpStatus: 409,
+      stage: stage ?? 'preflight',
+      message: `Ya hay una actualización ejecutándose en el nodo "${nodeName}".`,
+      hint: 'Espera unos segundos a que concluya la actualización en curso y comprueba el estado con «Probar conexión».',
+      recoveryCommand: null,
+      details,
+    };
+  }
+
+  if (
+    codeHint === 'update_requires_active_token' ||
+    params.httpStatus === 401 ||
+    /update_requires_active_token|\bunauthorized\b/i.test(rawCombined)
+  ) {
+    return {
+      code: 'update_requires_active_token',
+      httpStatus: 502,
+      stage: stage ?? 'preflight',
+      message: `El nodo "${nodeName}" rechazó el token al iniciar la actualización (credencial desincronizada o en ventana de gracia).`,
+      hint: 'Ejecuta «Probar conexión» para verificar/reconciliar el token activo o rota la credencial del nodo antes de reintentar.',
+      recoveryCommand: null,
+      details,
+    };
+  }
+
+  if (
+    codeHint === 'timeout' ||
+    /timed out|\betimedout\b|aborterror|\btimeout\b/i.test(rawCombined)
+  ) {
+    return {
+      code: 'timeout',
+      httpStatus: 502,
+      stage: stage ?? 'transport',
+      message: `La actualización del nodo "${nodeName}" agotó el tiempo de espera; npm ci o la compilación tardaron más de lo previsto y el nodo podría seguir reiniciándose.`,
+      hint: 'Espera unos segundos y pulsa «Probar conexión» para comprobar si el nodo ya arrancó con la nueva versión.',
+      recoveryCommand: null,
+      details,
+    };
+  }
+
+  if (
+    codeHint === 'tls_fingerprint_mismatch' ||
+    /fingerprint|\bcert_[a-z0-9_]+\b|certificate/i.test(rawCombined)
+  ) {
+    return {
+      code: 'tls_fingerprint_mismatch',
+      httpStatus: 502,
+      stage: stage ?? 'transport',
+      message: `Error de verificación TLS al conectar con el nodo "${nodeName}": la huella SHA-256 del certificado no coincide o cambió.`,
+      hint: 'Verifica la huella TLS SHA-256 del certificado del nodo en modo IP pública y actualízala si fue regenerada.',
+      recoveryCommand: null,
+      details,
+    };
+  }
+
+  if (codeHint === 'npm_install_failed') {
+    return {
+      code: 'npm_install_failed',
+      httpStatus: 502,
+      stage: stage ?? 'npm_ci',
+      message: `Falló la instalación de dependencias (npm ci) durante la actualización del nodo "${nodeName}".`,
+      hint: 'Comprueba la salida hacia el registro npm, el espacio libre en disco y los logs del servicio (journalctl -u bifrost-node -n 50).',
+      recoveryCommand: null,
+      details,
+    };
+  }
+
+  if (codeHint === 'build_failed') {
+    return {
+      code: 'build_failed',
+      httpStatus: 502,
+      stage: stage ?? 'npm_build',
+      message: `Falló la compilación (npm run build) durante la actualización del nodo "${nodeName}".`,
+      hint: 'Revisa los detalles del error o inspecciona journalctl -u bifrost-node -n 50 en el servidor del nodo.',
+      recoveryCommand: null,
+      details,
+    };
+  }
+
+  if (codeHint === 'git_fetch_failed') {
+    return {
+      code: 'git_fetch_failed',
+      httpStatus: 502,
+      stage: stage ?? 'git_fetch',
+      message: `Falló la descarga de cambios desde Git (git fetch) en el nodo "${nodeName}".`,
+      hint: 'Verifica que el servidor del nodo tenga salida DNS/HTTPS hacia GitHub y vuelve a intentarlo.',
+      recoveryCommand: null,
+      details,
+    };
+  }
+
+  if (codeHint === 'git_reset_failed') {
+    return {
+      code: 'git_reset_failed',
+      httpStatus: 502,
+      stage: stage ?? 'git_reset',
+      message: `Falló la aplicación de cambios con Git (git reset --hard) en el nodo "${nodeName}".`,
+      hint: 'Verifica el estado del repositorio en /opt/bifrost-node y los logs de bifrost-node.',
+      recoveryCommand: null,
+      details,
+    };
+  }
+
+  if (
+    codeHint === 'unreachable' ||
+    (params.httpStatus === undefined &&
+      (Boolean(params.transportError) ||
+        /\beconnrefused\b|\behostunreach\b|\benetunreach\b|\benotfound\b|\beconnreset\b|\bepipe\b|fetch failed|closed http response prematurely|unable to reach/i.test(
+          rawCombined,
+        )))
+  ) {
+    return {
+      code: 'unreachable',
+      httpStatus: 502,
+      stage: stage ?? 'transport',
+      message: `No se pudo alcanzar el endpoint del nodo "${nodeName}" para iniciar la actualización.`,
+      hint: 'Comprueba que el servicio bifrost-node esté activo, que Tailscale o la red pública responda y que el firewall permita el puerto configurado.',
+      recoveryCommand: null,
+      details,
+    };
+  }
+
+  if (
+    stage === 'npm_ci' ||
+    /\bnpm\b.*\b(ci|install)\b|npm err!|eresolve|lockfile/i.test(rawCombined)
+  ) {
+    return {
+      code: 'npm_install_failed',
+      httpStatus: 502,
+      stage: stage ?? 'npm_ci',
+      message: `Falló la instalación de dependencias (npm ci) durante la actualización del nodo "${nodeName}".`,
+      hint: 'Comprueba la salida hacia el registro npm, el espacio libre en disco y los logs del servicio (journalctl -u bifrost-node -n 50).',
+      recoveryCommand: null,
+      details,
+    };
+  }
+
+  if (stage === 'npm_build' || /\btsc\b|run build|error ts\d+/i.test(rawCombined)) {
+    return {
+      code: 'build_failed',
+      httpStatus: 502,
+      stage: stage ?? 'npm_build',
+      message: `Falló la compilación (npm run build) durante la actualización del nodo "${nodeName}".`,
+      hint: 'Revisa los detalles del error o inspecciona journalctl -u bifrost-node -n 50 en el servidor del nodo.',
+      recoveryCommand: null,
+      details,
+    };
+  }
+
+  if (stage === 'git_fetch' || /git\s+fetch/i.test(rawCombined)) {
+    return {
+      code: 'git_fetch_failed',
+      httpStatus: 502,
+      stage: stage ?? 'git_fetch',
+      message: `Falló la descarga de cambios desde Git (git fetch) en el nodo "${nodeName}".`,
+      hint: 'Verifica que el servidor del nodo tenga salida DNS/HTTPS hacia GitHub y vuelve a intentarlo.',
+      recoveryCommand: null,
+      details,
+    };
+  }
+
+  if (stage === 'git_reset' || /git\s+reset/i.test(rawCombined)) {
+    return {
+      code: 'git_reset_failed',
+      httpStatus: 502,
+      stage: stage ?? 'git_reset',
+      message: `Falló la aplicación de cambios con Git (git reset --hard) en el nodo "${nodeName}".`,
+      hint: 'Verifica el estado del repositorio en /opt/bifrost-node y los logs de bifrost-node.',
+      recoveryCommand: null,
+      details,
+    };
+  }
+
+  return {
+    code: 'unknown_error',
+    httpStatus: params.httpStatus === 409 ? 409 : 502,
+    stage,
+    message: `No se pudo completar la actualización del nodo "${nodeName}"${params.httpStatus ? ` (HTTP ${params.httpStatus})` : ''}.`,
+    hint: 'Revisa los detalles técnicos y los logs del servicio en el servidor del nodo (journalctl -u bifrost-node -n 50).',
+    recoveryCommand: null,
+    details,
+  };
+}
+
+function parseHealthUpdateState(data: Record<string, unknown> | undefined): {
+  updatePhase?: NodeUpdatePhase;
+  updateMessage?: string | null;
+} {
+  if (!data) return {};
+  const rawPhase = typeof data.updatePhase === 'string' ? data.updatePhase.trim() : '';
+  const updatePhase = VALID_NODE_UPDATE_PHASES.has(rawPhase as NodeUpdatePhase)
+    ? (rawPhase as NodeUpdatePhase)
+    : undefined;
+  const updateMessage =
+    typeof data.updateMessage === 'string'
+      ? formatSafeDiagnosticDetails(data.updateMessage)
+      : data.updateMessage === null
+        ? null
+        : undefined;
+  return {
+    ...(updatePhase !== undefined ? { updatePhase } : {}),
+    ...(updateMessage !== undefined ? { updateMessage } : {}),
+  };
 }
 
 function promotePendingTokenTx(params: {
@@ -1219,11 +1610,15 @@ type PendingReconcileResult =
       prevTokenExpiresAt: number;
       nodeCommit: string | null;
       peerFingerprint: string | null;
+      updatePhase?: NodeUpdatePhase;
+      updateMessage?: string | null;
     }
   | {
       outcome: 'cleared_stale';
       nodeCommit: string | null;
       peerFingerprint: string | null;
+      updatePhase?: NodeUpdatePhase;
+      updateMessage?: string | null;
     }
   | {
       outcome: 'cleared_corrupt';
@@ -1322,11 +1717,13 @@ async function reconcilePendingNodeTokenUnlocked(params: {
       nodeCommit,
       recoveredFromPending: true,
     });
+    const healthUpdate = parseHealthUpdateState(pendingRes.data);
     return {
       outcome: 'promoted',
       prevTokenExpiresAt,
       nodeCommit,
       peerFingerprint: pendingRes.peerFingerprint ?? null,
+      ...healthUpdate,
     };
   }
 
@@ -1379,10 +1776,12 @@ async function reconcilePendingNodeTokenUnlocked(params: {
           db.exec('ROLLBACK');
           throw err;
         }
+        const healthUpdate = parseHealthUpdateState(oldRes.data);
         return {
           outcome: 'cleared_stale',
           nodeCommit,
           peerFingerprint: oldRes.peerFingerprint ?? null,
+          ...healthUpdate,
         };
       }
       fallbackHttpStatus = oldRes.status;
@@ -1883,6 +2282,8 @@ export interface NodeConnectivityTestResult {
   status: NodeStatus;
   latencyMs: number | null;
   error?: string;
+  updatePhase?: NodeUpdatePhase;
+  updateMessage?: string | null;
 }
 
 export async function testNodeConnectivity(params: {
@@ -1957,6 +2358,7 @@ export async function testNodeConnectivity(params: {
 
     let healthy = false;
     let nodeCommit: string | null = null;
+    let healthUpdateState: { updatePhase?: NodeUpdatePhase; updateMessage?: string | null } = {};
     let httpStatus = 200;
     let promotedPending = false;
     let skipRedundantHealthCheck = false;
@@ -2013,9 +2415,21 @@ export async function testNodeConnectivity(params: {
           healthy = true;
           promotedPending = true;
           nodeCommit = reconciled.nodeCommit;
+          healthUpdateState = {
+            ...(reconciled.updatePhase !== undefined ? { updatePhase: reconciled.updatePhase } : {}),
+            ...(reconciled.updateMessage !== undefined
+              ? { updateMessage: reconciled.updateMessage }
+              : {}),
+          };
         } else if (reconciled.outcome === 'cleared_stale') {
           healthy = true;
           nodeCommit = reconciled.nodeCommit;
+          healthUpdateState = {
+            ...(reconciled.updatePhase !== undefined ? { updatePhase: reconciled.updatePhase } : {}),
+            ...(reconciled.updateMessage !== undefined
+              ? { updateMessage: reconciled.updateMessage }
+              : {}),
+          };
         } else if (reconciled.outcome === 'cleared_corrupt') {
           healthy = false;
           row = { ...row, pending_encrypted_token: null };
@@ -2046,6 +2460,9 @@ export async function testNodeConnectivity(params: {
         healthy && typeof res.data?.commit === 'string' && res.data.commit.trim().length > 0
           ? res.data.commit.trim()
           : null;
+      if (healthy) {
+        healthUpdateState = parseHealthUpdateState(res.data);
+      }
       if (!capturedPeerFingerprint && res.peerFingerprint && !row.tls_fingerprint && mode === 'public_ip') {
         capturedPeerFingerprint = normalizeHexFingerprint(res.peerFingerprint);
       }
@@ -2105,6 +2522,12 @@ export async function testNodeConnectivity(params: {
         ok: true,
         status: 'online',
         latencyMs,
+        ...(healthUpdateState.updatePhase !== undefined
+          ? { updatePhase: healthUpdateState.updatePhase }
+          : {}),
+        ...(healthUpdateState.updateMessage !== undefined
+          ? { updateMessage: healthUpdateState.updateMessage }
+          : {}),
       };
     }
 
@@ -2175,6 +2598,8 @@ export interface NodeUpdateTriggerResult {
   upToDate?: boolean;
   message: string;
   restarting: boolean;
+  previousCommit?: string | null;
+  newCommit?: string | null;
 }
 
 /**
@@ -2185,7 +2610,7 @@ export async function triggerNodeUpdate(
   db: DatabaseSync,
   masterKey: Buffer,
   nodeId: string,
-  _upstreamTls?: UpstreamTlsOptions,
+  options?: UpstreamTlsOptions,
 ): Promise<NodeUpdateTriggerResult> {
   const row = db
     .prepare(
@@ -2206,6 +2631,7 @@ export async function triggerNodeUpdate(
     );
   }
 
+  const nodeName = String(row.name ?? nodeId);
   const mode: NodeMode = row.mode === 'public_ip' ? 'public_ip' : 'tailscale';
   const tlsFingerprint =
     row.tls_fingerprint === null || row.tls_fingerprint === undefined
@@ -2214,7 +2640,7 @@ export async function triggerNodeUpdate(
 
   if (mode === 'public_ip' && !tlsFingerprint) {
     throw new NodeOperationError(
-      `Node "${String(row.name)}" in public_ip mode requires a pinned TLS SHA-256 fingerprint (tlsFingerprint) before triggering auto-update.`,
+      `Node "${nodeName}" in public_ip mode requires a pinned TLS SHA-256 fingerprint (tlsFingerprint) before triggering auto-update.`,
       400,
     );
   }
@@ -2226,6 +2652,11 @@ export async function triggerNodeUpdate(
     throw new NodeOperationError(`Failed to decrypt credentials for node "${nodeId}".`, 400);
   }
 
+  const timeoutMs =
+    typeof options?.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : DEFAULT_NODE_UPDATE_TIMEOUT_MS;
+
   let res: { status: number; data: Record<string, unknown> };
   try {
     res = await callNodeControlPlane({
@@ -2235,34 +2666,78 @@ export async function triggerNodeUpdate(
       tlsFingerprint,
       method: 'POST',
       path: '/_bifrost/update',
-      timeoutMs: 60_000,
+      timeoutMs,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    throw new NodeOperationError(
-      `Unable to reach node "${String(row.name)}" for auto-update: ${redactSecretsInText(msg)}`,
-      502,
-    );
+    const classified = classifyNodeUpdateError({
+      nodeName,
+      transportError: msg,
+      explicitSecrets: [rawToken],
+    });
+    throw new NodeOperationError(classified.message, classified.httpStatus, {
+      code: classified.code,
+      stage: classified.stage,
+      hint: classified.hint,
+      recoveryCommand: classified.recoveryCommand,
+      details: classified.details,
+    });
   }
 
   if (res.status !== 200 || res.data?.ok !== true) {
+    const remoteDetails =
+      typeof res.data?.details === 'string' && res.data.details.trim().length > 0
+        ? res.data.details.trim()
+        : null;
     const remoteErr =
-      typeof res.data?.error === 'string' && res.data.error.trim().length > 0
+      remoteDetails ??
+      (typeof res.data?.error === 'string' && res.data.error.trim().length > 0
         ? res.data.error.trim()
-        : `HTTP ${res.status}`;
-    throw new NodeOperationError(
-      `Node "${String(row.name)}" rejected auto-update: ${redactSecretsInText(remoteErr)}`,
-      res.status === 409 ? 409 : 502,
-    );
+        : `HTTP ${res.status}`);
+    const remoteCode =
+      typeof res.data?.code === 'string' && res.data.code.trim().length > 0
+        ? res.data.code.trim()
+        : null;
+    const remoteStage =
+      typeof res.data?.stage === 'string' && res.data.stage.trim().length > 0
+        ? res.data.stage.trim()
+        : null;
+
+    const classified = classifyNodeUpdateError({
+      nodeName,
+      httpStatus: res.status,
+      remoteError: remoteErr,
+      remoteCode,
+      remoteStage,
+      explicitSecrets: [rawToken],
+    });
+    throw new NodeOperationError(classified.message, classified.httpStatus, {
+      code: classified.code,
+      stage: classified.stage,
+      hint: classified.hint,
+      recoveryCommand: classified.recoveryCommand,
+      details: classified.details,
+    });
   }
+
+  const previousCommit =
+    typeof res.data.previousCommit === 'string' && res.data.previousCommit.trim().length > 0
+      ? res.data.previousCommit.trim()
+      : null;
+  const newCommit =
+    typeof res.data.newCommit === 'string' && res.data.newCommit.trim().length > 0
+      ? res.data.newCommit.trim()
+      : null;
 
   return {
     ok: true,
-    ...(res.data.upToDate !== undefined ? { upToDate: Boolean(res.data.upToDate) } : {}),
+    upToDate: Boolean(res.data.upToDate ?? false),
     message:
       typeof res.data.message === 'string' && res.data.message.trim().length > 0
         ? res.data.message.trim()
         : 'Node update triggered and restarting.',
     restarting: res.data.restarting !== undefined ? Boolean(res.data.restarting) : true,
+    previousCommit,
+    newCommit,
   };
 }
