@@ -1157,11 +1157,20 @@ function validateBackupJsonPayload(
     },
   );
 
+  const seenRoutingFlowIds = new Set<string>();
+  const seenRoutingFlowSlugs = new Set<string>();
   const routingFlows: BackupRoutingFlowRecord[] =
     root.routingFlows === undefined
       ? []
       : reqArray(root, 'routingFlows').map((item, i) => {
           const r = assertPlainRecordWithAllowedKeys(item, ROUTING_FLOW_KEYS, `routingFlows[${i}]`);
+          const flowId = reqString(r, 'id', `routingFlows[${i}]`);
+          if (seenRoutingFlowIds.has(flowId)) {
+            throw new BackupValidationError(
+              `Invalid BIFROST1 payload: duplicate routingFlows id "${flowId}".`,
+            );
+          }
+          seenRoutingFlowIds.add(flowId);
           const enabled = reqInt(r, 'enabled', `routingFlows[${i}]`);
           if (enabled !== 0 && enabled !== 1) {
             throw new BackupValidationError(
@@ -1202,8 +1211,14 @@ function validateBackupJsonPayload(
               `Invalid BIFROST1 payload: "routingFlows[${i}]" failed validation: ${msg}`,
             );
           }
+          if (seenRoutingFlowSlugs.has(validatedFlow.slug)) {
+            throw new BackupValidationError(
+              `Invalid BIFROST1 payload: duplicate routingFlows slug "${validatedFlow.slug}".`,
+            );
+          }
+          seenRoutingFlowSlugs.add(validatedFlow.slug);
           return {
-            id: reqString(r, 'id', `routingFlows[${i}]`),
+            id: flowId,
             slug: validatedFlow.slug,
             name: validatedFlow.name,
             description: validatedFlow.description,

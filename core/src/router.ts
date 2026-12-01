@@ -2659,10 +2659,13 @@ export async function executeChatCompletions(options: {
 
     reservationTransferredToStream = true;
 
+    let streamLoopDone: Promise<void> = Promise.resolve();
+
     const stream = new ReadableStream<Uint8Array>({
-      cancel() {
+      async cancel() {
         clientAborted = true;
         cancelActiveReader();
+        await streamLoopDone;
       },
       start(controller) {
         const safeEnqueue = (chunk: Uint8Array): boolean => {
@@ -2683,7 +2686,7 @@ export async function executeChatCompletions(options: {
           }
         };
 
-        void (async () => {
+        streamLoopDone = (async () => {
           let activeConn: ActiveStreamConnection | null = initialConnection;
 
           let contentAccumulated = '';
@@ -3297,7 +3300,7 @@ export async function executeChatCompletions(options: {
               const isMidStreamContinuation = contentCharsTotal > 0;
 
               let nextConn: ActiveStreamConnection | null = null;
-              if (!hasPartialToolCalls && !hasReasoningWithoutContent) {
+              if (!clientAborted && !hasPartialToolCalls && !hasReasoningWithoutContent) {
                 let continuationMaxOutput: number | null = effectiveInitialMaxOutput;
                 let canContinueWithinBudget = true;
 
@@ -4355,9 +4358,6 @@ async function peekSseStreamBeforeFirstToken(
       }
     }
   } catch (err) {
-    if (signal) {
-      signal.removeEventListener('abort', onAbort);
-    }
     await cancelAndRelease();
     if (signal?.aborted) {
       return { kind: 'aborted' };
@@ -4366,10 +4366,10 @@ async function peekSseStreamBeforeFirstToken(
       err instanceof Error ? err.message : 'Upstream stream failed before first token.',
     ).slice(0, 300);
     return { kind: 'empty', message: safeMsg };
-  }
-
-  if (signal) {
-    signal.removeEventListener('abort', onAbort);
+  } finally {
+    if (signal) {
+      signal.removeEventListener('abort', onAbort);
+    }
   }
 
   if (signal?.aborted) {

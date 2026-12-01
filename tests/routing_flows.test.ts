@@ -1342,4 +1342,238 @@ describe('Phase 2 Backend (Issue #129) — Conditional Routing Flows (`route/<sl
       legacyRestoreDb.close();
     }
   });
+
+  it('9) security audit regressions: blocks prototype pollution & Object.prototype collisions, releases strict-quota in-flight reservation on MAX_SSE_PEEK_BYTES cancel, rejects duplicate backup flows & invalid route allowedModels', async () => {
+    const fetchImpl = createOfflineFetch(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+      if (url.includes('prov-a.example.test')) {
+        // Stream > 1 MiB of SSE keepalive comments with no tokens, triggering MAX_SSE_PEEK_BYTES cancel
+        const encoder = new TextEncoder();
+        const padChunk = encoder.encode(`: ${'k'.repeat(65_500)}\n\n`);
+        let sent = 0;
+        const overflowStream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (sent < 25) {
+              sent += 1;
+              controller.enqueue(padChunk);
+            } else {
+              controller.close();
+            }
+          },
+        });
+        return new Response(overflowStream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+        });
+      }
+
+      if (url.includes('prov-d.example.test')) {
+        return makeSseResponse([
+          'data: {"choices":[{"index":0,"delta":{"content":"Recovered after peek overflow"},"finish_reason":null}]}\n\n',
+          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+          'data: [DONE]\n\n',
+        ]);
+      }
+
+      return undefined;
+    });
+
+    const fx = await setupRoutingFixture({ fetchImpl });
+    const dupRestoreDb = openDatabase(':memory:');
+    try {
+      // 9a: Reserved prototype-pollution IDs rejected on nodes and edges
+      for (const badId of ['__proto__', 'constructor', 'prototype']) {
+        const resBadNode = await fx.app.request('/api/routes', {
+          method: 'POST',
+          headers: { Cookie: fx.adminCookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            slug: 'bad-node-id',
+            name: 'Bad Node ID',
+            entryNodeId: badId,
+            graph: {
+              nodes: [{ id: badId, modelFullId: 'prov-a/model-a', position: { x: 0, y: 0 } }],
+              edges: [],
+            },
+          }),
+        });
+        assert.equal(resBadNode.status, 400, `Node id "${badId}" must be rejected`);
+      }
+
+      const resBadEdge = await fx.app.request('/api/routes', {
+        method: 'POST',
+        headers: { Cookie: fx.adminCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          slug: 'bad-edge-id',
+          name: 'Bad Edge ID',
+          entryNodeId: 'n1',
+          graph: {
+            nodes: [
+              { id: 'n1', modelFullId: 'prov-a/model-a', position: { x: 0, y: 0 } },
+              { id: 'n2', modelFullId: 'prov-b/model-b', position: { x: 100, y: 0 } },
+            ],
+            edges: [
+              {
+                id: 'constructor',
+                sourceNodeId: 'n1',
+                targetNodeId: 'n2',
+                condition: 'on_any_error',
+                priority: 0,
+              },
+            ],
+          },
+        }),
+      });
+      assert.equal(resBadEdge.status, 400, 'Reserved edge id "constructor" must be rejected');
+
+      // 9b: Object.prototype key ("toString") as node id simulates cleanly without prototype collision,
+      //     and raw JSON {"nodeOutcomes":{"__proto__":"rate_limit"}} is rejected with 400
+      const resToString = await fx.app.request('/api/routes', {
+        method: 'POST',
+        headers: { Cookie: fx.adminCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          slug: 'proto-safe-flow',
+          name: 'Proto Safe Flow',
+          entryNodeId: 'toString',
+          graph: {
+            nodes: [
+              { id: 'toString', modelFullId: 'prov-a/model-a', position: { x: 0, y: 0 } },
+              { id: 'fallback', modelFullId: 'prov-b/model-b', position: { x: 200, y: 0 } },
+            ],
+            edges: [
+              {
+                id: 'e1',
+                sourceNodeId: 'toString',
+                targetNodeId: 'fallback',
+                condition: 'on_any_error',
+                priority: 0,
+              },
+            ],
+          },
+        }),
+      });
+      assert.equal(resToString.status, 201);
+      const createdProto = (await resToString.json()) as { route: { id: string } };
+
+      const simOkRes = await fx.app.request(`/api/routes/${createdProto.route.id}/simulate`, {
+        method: 'POST',
+        headers: { Cookie: fx.adminCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(simOkRes.status, 200);
+      const simOkBody = (await simOkRes.json()) as {
+        outcome: string;
+        resolvedNodeId: string;
+        steps: Array<{ result: string }>;
+      };
+      assert.equal(simOkBody.outcome, 'resolved');
+      assert.equal(simOkBody.resolvedNodeId, 'toString');
+      assert.equal(simOkBody.steps[0]?.result, 'ok');
+
+      const simProtoRes = await fx.app.request(`/api/routes/${createdProto.route.id}/simulate`, {
+        method: 'POST',
+        headers: { Cookie: fx.adminCookie, 'Content-Type': 'application/json' },
+        body: '{"nodeOutcomes":{"__proto__":"rate_limit"}}',
+      });
+      assert.equal(simProtoRes.status, 400);
+
+      // 9c: MAX_SSE_PEEK_BYTES cancel deterministically releases strict-quota in-flight reservation before hop 2
+      const resPeekFlow = await fx.app.request('/api/routes', {
+        method: 'POST',
+        headers: { Cookie: fx.adminCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildBranchingRoutePayload('peek-limit-flow')),
+      });
+      assert.equal(resPeekFlow.status, 201);
+
+      // Reserve >50% of daily quota per hop (max_tokens: 250 out of 400): if hop 1 didn't release before hop 2,
+      // hop 2 would hit a false 429 daily_quota_exceeded!
+      const strictPeekGuest = await fx.createGuest({
+        username: 'guest-strict-peek',
+        allowedModels: ['route/peek-limit-flow'],
+        dailyTokenLimit: 400,
+        enforceStrictQuota: true,
+      });
+
+      const peekFailoverRes = await fx.app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${strictPeekGuest.rawApiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'route/peek-limit-flow',
+          messages: [{ role: 'user', content: 'hi' }],
+          max_tokens: 250,
+          stream: true,
+        }),
+      });
+      assert.equal(
+        peekFailoverRes.status,
+        200,
+        'Strict-quota guest must fail over to hop 2 without false 429 after MAX_SSE_PEEK_BYTES cancel',
+      );
+      assert.equal(peekFailoverRes.headers.get('x-bifrost-resolved-model'), 'prov-d/model-d');
+      assert.equal(peekFailoverRes.headers.get('x-bifrost-route-hops'), '2');
+      const peekFailoverBody = await peekFailoverRes.text();
+      assert.ok(peekFailoverBody.includes('Recovered after peek overflow'));
+
+      // 9d: Duplicate routingFlows id/slug in backup envelope is rejected
+      const backupPassword = 'backup-dup-test-password-123';
+      const envelope = await exportEncryptedBackup({
+        db: fx.db,
+        masterKey: fx.masterKey,
+        password: backupPassword,
+        includeProvidersAndConfig: true,
+        includeProviderKeys: false,
+        includeUsersAndQuotas: false,
+        includeNodes: false,
+      });
+      const rawBackup = JSON.parse(
+        await unpackBifrostEnvelopeRaw(envelope, backupPassword),
+      ) as { routingFlows: Array<Record<string, unknown>> };
+      assert.ok(rawBackup.routingFlows.length >= 1);
+      const firstFlow = rawBackup.routingFlows[0]!;
+      rawBackup.routingFlows.push({ ...firstFlow, id: randomUUID() }); // duplicate slug
+      const dupSlugEnvelope = await packBifrostEnvelope(rawBackup, backupPassword);
+      await assert.rejects(
+        () =>
+          importEncryptedBackup({
+            db: dupRestoreDb,
+            masterKey: randomBytes(32),
+            envelope: dupSlugEnvelope,
+            password: backupPassword,
+          }),
+        /duplicate routingFlows slug/i,
+      );
+
+      // 9e: allowedModels rejects malformed route/* patterns ("route/a/b", "route/x")
+      for (const badRouteAccess of ['route/a/b', 'route/x']) {
+        const resBadInv = await fx.app.request('/api/invitations', {
+          method: 'POST',
+          headers: { Cookie: fx.adminCookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            allowedModels: [badRouteAccess],
+            dailyTokenLimit: 1000,
+          }),
+        });
+        assert.equal(
+          resBadInv.status,
+          400,
+          `Invalid route access pattern "${badRouteAccess}" must be rejected`,
+        );
+      }
+      const resValidWildcardInv = await fx.app.request('/api/invitations', {
+        method: 'POST',
+        headers: { Cookie: fx.adminCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          allowedModels: ['route/*'],
+          dailyTokenLimit: 1000,
+        }),
+      });
+      assert.equal(resValidWildcardInv.status, 201);
+    } finally {
+      fx.db.close();
+      dupRestoreDb.close();
+    }
+  });
 });

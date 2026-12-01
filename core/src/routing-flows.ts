@@ -132,6 +132,11 @@ export class RoutingFlowValidationError extends Error {
 
 const ROUTE_SLUG_RE = /^[a-z0-9][a-z0-9-]{1,47}$/;
 const GRAPH_ELEMENT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const FORBIDDEN_GRAPH_ELEMENT_IDS = new Set<string>([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 const VALID_EDGE_CONDITIONS = new Set<string>(ROUTING_EDGE_CONDITIONS);
 const VALID_SIMULATION_OUTCOMES = new Set<string>([
@@ -319,6 +324,13 @@ export function validateRoutingFlowInput(raw: unknown): ValidatedRoutingFlowInpu
         `Node at index ${i} must have a valid "id" matching /^[a-zA-Z0-9_-]{1,64}$/.`,
       );
     }
+    if (FORBIDDEN_GRAPH_ELEMENT_IDS.has(item.id)) {
+      throw new RoutingFlowValidationError(
+        400,
+        `Node at index ${i} cannot use reserved identifier "${item.id}".`,
+        'forbidden_graph_element_id',
+      );
+    }
     if (nodeIds.has(item.id)) {
       throw new RoutingFlowValidationError(400, `Duplicate node id "${item.id}" in graph.nodes.`);
     }
@@ -416,6 +428,13 @@ export function validateRoutingFlowInput(raw: unknown): ValidatedRoutingFlowInpu
       throw new RoutingFlowValidationError(
         400,
         `Edge at index ${i} must have a valid "id" matching /^[a-zA-Z0-9_-]{1,64}$/.`,
+      );
+    }
+    if (FORBIDDEN_GRAPH_ELEMENT_IDS.has(item.id)) {
+      throw new RoutingFlowValidationError(
+        400,
+        `Edge at index ${i} cannot use reserved identifier "${item.id}".`,
+        'forbidden_graph_element_id',
       );
     }
     if (edgeIds.has(item.id)) {
@@ -791,7 +810,7 @@ export function simulateRoutingFlow(
   flow: RoutingFlowRecord,
   rawInput?: unknown,
 ): RoutingFlowSimulationResult {
-  let nodeOutcomes: Record<string, RoutingFlowSimulationOutcome> = {};
+  const nodeOutcomes = new Map<string, RoutingFlowSimulationOutcome>();
 
   if (rawInput !== undefined && rawInput !== null) {
     if (!isPlainObject(rawInput)) {
@@ -804,17 +823,22 @@ export function simulateRoutingFlow(
           'Field "nodeOutcomes" must be an object mapping node IDs to outcomes.',
         );
       }
-      const normalized: Record<string, RoutingFlowSimulationOutcome> = {};
       for (const [nodeId, rawOutcome] of Object.entries(rawInput.nodeOutcomes)) {
+        if (FORBIDDEN_GRAPH_ELEMENT_IDS.has(nodeId)) {
+          throw new RoutingFlowValidationError(
+            400,
+            `Reserved identifier "${nodeId}" is not allowed in "nodeOutcomes".`,
+            'forbidden_graph_element_id',
+          );
+        }
         if (typeof rawOutcome !== 'string' || !VALID_SIMULATION_OUTCOMES.has(rawOutcome)) {
           throw new RoutingFlowValidationError(
             400,
             `Invalid simulated outcome "${String(rawOutcome)}" for node "${nodeId}". Expected one of: ok, rate_limit, modality_not_supported, other_error.`,
           );
         }
-        normalized[nodeId] = rawOutcome as RoutingFlowSimulationOutcome;
+        nodeOutcomes.set(nodeId, rawOutcome as RoutingFlowSimulationOutcome);
       }
-      nodeOutcomes = normalized;
     }
   }
 
@@ -835,7 +859,7 @@ export function simulateRoutingFlow(
     hops += 1;
     visitedNodeIds.add(node.id);
 
-    const result: RoutingFlowSimulationOutcome = nodeOutcomes[node.id] ?? 'ok';
+    const result: RoutingFlowSimulationOutcome = nodeOutcomes.get(node.id) ?? 'ok';
     if (result === 'ok') {
       steps.push({
         hop: hops,
