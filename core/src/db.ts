@@ -221,6 +221,7 @@ CREATE TABLE IF NOT EXISTS playground_messages (
   role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
   encrypted_content BLOB NOT NULL,
   encrypted_reasoning BLOB,
+  encrypted_attachments BLOB,
   model_full_id TEXT,
   metrics_json TEXT,
   created_at INTEGER NOT NULL
@@ -316,6 +317,17 @@ function ensurePlaygroundChatsColumns(db: DatabaseSync): void {
 
   if (!colNames.has('encrypted_settings')) {
     db.exec(`ALTER TABLE playground_chats ADD COLUMN encrypted_settings BLOB;`);
+  }
+}
+
+function ensurePlaygroundMessagesColumns(db: DatabaseSync): void {
+  const cols = db
+    .prepare(`PRAGMA table_info(playground_messages)`)
+    .all() as Array<{ name: string }>;
+  const colNames = new Set(cols.map((c) => c.name));
+
+  if (!colNames.has('encrypted_attachments')) {
+    db.exec(`ALTER TABLE playground_messages ADD COLUMN encrypted_attachments BLOB;`);
   }
 }
 
@@ -480,6 +492,7 @@ export function initDatabase(db: DatabaseSync): DatabaseSync {
   ensureInternalApiKeysColumns(db);
   ensureUsageLogsColumns(db);
   ensurePlaygroundChatsColumns(db);
+  ensurePlaygroundMessagesColumns(db);
   return db;
 }
 

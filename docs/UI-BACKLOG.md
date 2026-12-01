@@ -67,10 +67,18 @@ Registro vivo de tareas pendientes de interfaz (`panel/`) y decisiones de produc
 
 ---
 
+## Ola UI-4 — Pendiente (Multimodal, Docs y Rutas)
+
+| Estado | ID | Área / Archivo | Descripción técnica |
+| --- | --- | --- | --- |
+| [ ] | `PG-MEDIA-01` | Prioridad Alta — `PlaygroundTab` | Adjuntar fotos en el Playground: botón adjuntar, pegar desde portapapeles (`Ctrl+V`) y arrastrar y soltar (*drag & drop*), con compresión en el cliente a WebP/JPEG `≤ 512 KiB` (máx. 4 imágenes por mensaje; MIME permitidos `image/jpeg`, `image/png`, `image/webp`, `image/gif`; límite backend `768 KiB` por imagen / `2 MiB` total / `16 MiB` cuerpo HTTP). Mostrar vista previa en el composer y en las burbujas del historial leyendo `message.attachments`. Añadir aviso claro cuando el modelo seleccionado no declara `'image'` en `modalities.input`. Renderizar un cartel específico y comprensible cuando `err.data.code === 'modality_not_supported'` o `message.metrics?.errorCode === 'modality_not_supported'`, diferenciado visualmente de errores `429` / *rate limit*. Mostrar nota/placeholder informando del `DEFAULT_PLAYGROUND_SYSTEM_PROMPT` honesto anti-alucinación activo automáticamente cuando el campo de *system prompt* está vacío (y opcionalmente permitir desactivarlo con `useDefaultSystemPrompt: false`). |
+| [ ] | `DOCS-01` | Prioridad Alta — nueva pestaña `DocsTab` + navegación en `App.tsx` | Promovido desde `UI-FUTURO`. Apartado de documentación integrada dentro del panel accesible para `admin` y `guest`, con URL base dinámica (`window.location.origin + '/v1'`) y snippets copiables en 1 clic para: Cursor, Zed, OpenCode, cURL, SDK Node.js, SDK Python, envío de imágenes/multimodal (`content: [{ type: 'text' }, { type: 'image_url' }]`), y (solo visible para `role === 'admin'`) despliegue tras proxy inverso HTTPS (`BIFROST_TRUST_PROXY=true`) y vinculación de nodos de salida. |
+
+---
+
 ## UI-FUTURO — Decisiones en standby (NO implementar sin diseñar antes con el dueño)
 
 > **IMPORTANTE:** Ninguno de los siguientes puntos debe implementarse sin una definición de diseño y aprobación previa del dueño del repositorio.
 
 - **Límite opcional de peticiones por minuto/hora (`RPM` / `RPH`) para invitados:** diseño de configuración por usuario invitado + gráfico de peticiones totales.
 - **Retención configurable de métricas e indicador de recursos:** selector de retención (`30` / `90` / `120` días / `Ilimitado`) + indicador de uso de espacio en disco y RAM pensado para despliegues en VM de 1 GB de RAM.
-- **Documentación integrada / guía rápida «Cómo conectar clientes»:** sección en el panel con ejemplos claros para configurar clientes compatibles con OpenAI usando `sk-bf-...`.

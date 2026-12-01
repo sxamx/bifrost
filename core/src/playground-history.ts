@@ -12,11 +12,34 @@ export const MAX_PLAYGROUND_SYSTEM_PROMPT_LENGTH = 100_000;
 export const MAX_PLAYGROUND_METRIC_ERROR_LENGTH = 2_000;
 export const MAX_PLAYGROUND_BATCH_MESSAGES = 50;
 export const MAX_PLAYGROUND_MODEL_ID_LENGTH = 256;
+export const MAX_PLAYGROUND_ATTACHMENTS_PER_MESSAGE = 4;
+export const MAX_PLAYGROUND_ATTACHMENT_BYTES = 768 * 1024; // 768 KiB decoded per image (headroom for <=512 KiB compressed)
+export const MAX_PLAYGROUND_TOTAL_ATTACHMENT_BYTES = 2 * 1024 * 1024; // 2 MiB decoded total per message
+export const MAX_PLAYGROUND_ATTACHMENT_NAME_LENGTH = 120;
+export const MAX_PLAYGROUND_ERROR_CODE_LENGTH = 64;
 
 export type PlaygroundMessageRole = 'user' | 'assistant' | 'system';
 export type PlaygroundReasoningEffort = 'none' | 'low' | 'medium' | 'high';
+export type PlaygroundImageMimeType = 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif';
+
+export const ALLOWED_PLAYGROUND_IMAGE_MIME_TYPES = new Set<string>([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+]);
 
 const VALID_REASONING_EFFORTS = new Set<string>(['none', 'low', 'medium', 'high']);
+const IMAGE_DATA_URL_RE = /^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i;
+const SAFE_ERROR_CODE_RE = /^[a-z0-9._-]{1,64}$/i;
+
+export interface PlaygroundImageAttachment {
+  type: 'image';
+  dataUrl: string;
+  mimeType: PlaygroundImageMimeType;
+  name?: string | null;
+  sizeBytes: number;
+}
 
 export interface PlaygroundChatSettings {
   reasoningEffort?: PlaygroundReasoningEffort;
@@ -32,6 +55,7 @@ export interface PlaygroundMessageMetrics {
   completionTokens?: number | null;
   reasoningTokens?: number | null;
   error?: string | null;
+  errorCode?: string | null;
 }
 
 export interface PlaygroundChatSummary {
@@ -51,6 +75,7 @@ export interface PlaygroundChatMessage {
   role: PlaygroundMessageRole;
   content: string;
   reasoningContent: string | null;
+  attachments: PlaygroundImageAttachment[];
   modelFullId: string | null;
   metrics: PlaygroundMessageMetrics | null;
   createdAt: number;
@@ -67,6 +92,7 @@ export interface AppendPlaygroundMessageInput {
   role: PlaygroundMessageRole;
   content: string;
   reasoningContent?: string | null;
+  attachments?: PlaygroundImageAttachment[] | null;
   modelFullId?: string | null;
   metrics?: PlaygroundMessageMetrics | null;
 }
@@ -105,6 +131,7 @@ interface RawMessageRow {
   role: string;
   encrypted_content: Uint8Array | Buffer;
   encrypted_reasoning: Uint8Array | Buffer | null;
+  encrypted_attachments?: Uint8Array | Buffer | null;
   model_full_id: string | null;
   metrics_json: string | null;
   created_at: number | bigint;
@@ -369,7 +396,152 @@ function sanitizeMetrics(raw: unknown): PlaygroundMessageMetrics | null {
     }
   }
 
+  if ('errorCode' in obj && obj.errorCode !== undefined) {
+    if (obj.errorCode === null) {
+      out.errorCode = null;
+      hasAny = true;
+    } else if (typeof obj.errorCode === 'string') {
+      const trimmed = obj.errorCode.trim().slice(0, MAX_PLAYGROUND_ERROR_CODE_LENGTH);
+      if (trimmed.length === 0) {
+        out.errorCode = null;
+      } else if (SAFE_ERROR_CODE_RE.test(trimmed)) {
+        out.errorCode = trimmed;
+      } else {
+        throw new PlaygroundHistoryError(400, 'metrics.errorCode contains invalid characters.');
+      }
+      hasAny = true;
+    } else {
+      throw new PlaygroundHistoryError(400, 'metrics.errorCode must be a string or null.');
+    }
+  }
+
   return hasAny ? out : null;
+}
+
+export function sanitizePlaygroundImageDataUrl(
+  rawUrl: unknown,
+  rawName?: unknown,
+): PlaygroundImageAttachment {
+  if (typeof rawUrl !== 'string') {
+    throw new PlaygroundHistoryError(400, 'Image attachment dataUrl must be a string.');
+  }
+  const trimmed = rawUrl.trim();
+  const match = IMAGE_DATA_URL_RE.exec(trimmed);
+  if (!match) {
+    throw new PlaygroundHistoryError(
+      400,
+      'Only base64 data URIs with image/jpeg, image/png, image/webp, or image/gif are allowed.',
+    );
+  }
+
+  const mimeType = match[1]!.toLowerCase() as PlaygroundImageMimeType;
+  if (!ALLOWED_PLAYGROUND_IMAGE_MIME_TYPES.has(mimeType)) {
+    throw new PlaygroundHistoryError(400, `Unsupported image MIME type "${mimeType}".`);
+  }
+
+  const cleanedB64 = match[2]!.replace(/\s+/g, '');
+  if (cleanedB64.length === 0 || !/^[A-Za-z0-9+/]+=*$/.test(cleanedB64)) {
+    throw new PlaygroundHistoryError(400, 'Image attachment contains invalid base64 data.');
+  }
+
+  // Quick pre-decode upper-bound check to avoid allocating huge buffers
+  const maxEncodedChars = Math.ceil((MAX_PLAYGROUND_ATTACHMENT_BYTES * 4) / 3) + 8;
+  if (cleanedB64.length > maxEncodedChars) {
+    throw new PlaygroundHistoryError(
+      400,
+      `Image attachment exceeds maximum size of ${Math.floor(MAX_PLAYGROUND_ATTACHMENT_BYTES / 1024)} KiB.`,
+    );
+  }
+
+  const decoded = Buffer.from(cleanedB64, 'base64');
+  if (decoded.byteLength === 0) {
+    throw new PlaygroundHistoryError(400, 'Image attachment must not be empty.');
+  }
+  if (decoded.byteLength > MAX_PLAYGROUND_ATTACHMENT_BYTES) {
+    throw new PlaygroundHistoryError(
+      400,
+      `Image attachment exceeds maximum size of ${Math.floor(MAX_PLAYGROUND_ATTACHMENT_BYTES / 1024)} KiB.`,
+    );
+  }
+
+  let safeName: string | null = null;
+  if (typeof rawName === 'string') {
+    const cleanedName = rawName
+      .replace(/[\x00-\x1f\x7f]/g, '')
+      .trim()
+      .slice(0, MAX_PLAYGROUND_ATTACHMENT_NAME_LENGTH);
+    if (cleanedName.length > 0) {
+      safeName = cleanedName;
+    }
+  }
+
+  return {
+    type: 'image',
+    dataUrl: `data:${mimeType};base64,${cleanedB64}`,
+    mimeType,
+    name: safeName,
+    sizeBytes: decoded.byteLength,
+  };
+}
+
+export function sanitizePlaygroundAttachments(raw: unknown): PlaygroundImageAttachment[] {
+  if (raw === undefined || raw === null) {
+    return [];
+  }
+  if (!Array.isArray(raw)) {
+    throw new PlaygroundHistoryError(400, 'attachments must be an array.');
+  }
+  if (raw.length > MAX_PLAYGROUND_ATTACHMENTS_PER_MESSAGE) {
+    throw new PlaygroundHistoryError(
+      400,
+      `A message may include at most ${MAX_PLAYGROUND_ATTACHMENTS_PER_MESSAGE} image attachments.`,
+    );
+  }
+
+  const out: PlaygroundImageAttachment[] = [];
+  let totalBytes = 0;
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new PlaygroundHistoryError(400, 'Each attachment must be an object.');
+    }
+    const rec = item as Record<string, unknown>;
+    if (rec.type !== undefined && rec.type !== 'image') {
+      throw new PlaygroundHistoryError(400, 'Only "image" attachments are supported.');
+    }
+    const sanitized = sanitizePlaygroundImageDataUrl(rec.dataUrl ?? rec.url, rec.name);
+    totalBytes += sanitized.sizeBytes;
+    if (totalBytes > MAX_PLAYGROUND_TOTAL_ATTACHMENT_BYTES) {
+      throw new PlaygroundHistoryError(
+        400,
+        `Total image attachments exceed ${Math.floor(MAX_PLAYGROUND_TOTAL_ATTACHMENT_BYTES / 1024)} KiB per message.`,
+      );
+    }
+    out.push(sanitized);
+  }
+
+  return out;
+}
+
+function encryptMessageAttachments(
+  attachments: PlaygroundImageAttachment[],
+  userKey: Buffer,
+): Buffer | null {
+  if (!attachments || attachments.length === 0) return null;
+  return encryptSecret(JSON.stringify(attachments), userKey);
+}
+
+function decryptMessageAttachments(
+  blob: Uint8Array | Buffer | null | undefined,
+  userKey: Buffer,
+): PlaygroundImageAttachment[] {
+  if (blob === null || blob === undefined) return [];
+  try {
+    const rawText = decryptSecret(blob, userKey);
+    const parsed = JSON.parse(rawText) as unknown;
+    return sanitizePlaygroundAttachments(parsed);
+  } catch {
+    return [];
+  }
 }
 
 function parseMetricsJson(rawJson: string | null): PlaygroundMessageMetrics | null {
@@ -408,6 +580,18 @@ function parseMetricsJson(rawJson: string | null): PlaygroundMessageMetrics | nu
         hasAny = true;
       }
     }
+    if ('errorCode' in obj) {
+      if (obj.errorCode === null) {
+        out.errorCode = null;
+        hasAny = true;
+      } else if (
+        typeof obj.errorCode === 'string' &&
+        SAFE_ERROR_CODE_RE.test(obj.errorCode.trim())
+      ) {
+        out.errorCode = obj.errorCode.trim();
+        hasAny = true;
+      }
+    }
     return hasAny ? out : null;
   } catch {
     return null;
@@ -418,6 +602,7 @@ function validateSingleMessageInput(raw: unknown): {
   role: PlaygroundMessageRole;
   content: string;
   reasoningContent: string | null;
+  attachments: PlaygroundImageAttachment[];
   modelFullId: string | null;
   metrics: PlaygroundMessageMetrics | null;
 } {
@@ -459,10 +644,16 @@ function validateSingleMessageInput(raw: unknown): {
     }
   }
 
+  const attachments = sanitizePlaygroundAttachments(obj.attachments);
   const modelFullId = validateModelFullId(obj.modelFullId);
   const metrics = sanitizeMetrics(obj.metrics);
 
-  if (obj.content.length === 0 && reasoningContent === null && !metrics?.error) {
+  if (
+    obj.content.length === 0 &&
+    reasoningContent === null &&
+    attachments.length === 0 &&
+    !metrics?.error
+  ) {
     throw new PlaygroundHistoryError(400, 'Message content must not be empty.');
   }
 
@@ -470,6 +661,7 @@ function validateSingleMessageInput(raw: unknown): {
     role,
     content: obj.content,
     reasoningContent,
+    attachments,
     modelFullId,
     metrics,
   };
@@ -498,6 +690,7 @@ function mapMessageRow(row: RawMessageRow, userKey: Buffer): PlaygroundChatMessa
       row.encrypted_reasoning !== null && row.encrypted_reasoning !== undefined
         ? decryptSecret(row.encrypted_reasoning, userKey)
         : null,
+    attachments: decryptMessageAttachments(row.encrypted_attachments, userKey),
     modelFullId: row.model_full_id ?? null,
     metrics: parseMetricsJson(row.metrics_json),
     createdAt: Number(row.created_at),
@@ -592,7 +785,7 @@ export function getPlaygroundChatDetail(
   const messageRows = db
     .prepare(
       `SELECT id, chat_id, user_id, role, encrypted_content, encrypted_reasoning,
-              model_full_id, metrics_json, created_at
+              encrypted_attachments, model_full_id, metrics_json, created_at
        FROM playground_messages
        WHERE chat_id = ? AND user_id = ?
        ORDER BY created_at ASC, rowid ASC`,
@@ -737,10 +930,13 @@ export function appendPlaygroundMessages(
   let nextEncryptedTitle: Uint8Array | Buffer = existing.encrypted_title;
   if (nextTitle === DEFAULT_PLAYGROUND_CHAT_TITLE) {
     const firstUserMsg = validated.find(
-      (m) => m.role === 'user' && m.content.trim().length > 0,
+      (m) => m.role === 'user' && (m.content.trim().length > 0 || m.attachments.length > 0),
     );
     if (firstUserMsg) {
-      nextTitle = buildAutoTitleFromContent(firstUserMsg.content);
+      nextTitle =
+        firstUserMsg.content.trim().length > 0
+          ? buildAutoTitleFromContent(firstUserMsg.content)
+          : 'Imagen adjunta';
       nextEncryptedTitle = encryptSecret(nextTitle, userKey);
     }
   }
@@ -756,8 +952,8 @@ export function appendPlaygroundMessages(
   const insertStmt = db.prepare(
     `INSERT INTO playground_messages (
        id, chat_id, user_id, role, encrypted_content, encrypted_reasoning,
-       model_full_id, metrics_json, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       encrypted_attachments, model_full_id, metrics_json, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
 
   db.exec('BEGIN IMMEDIATE');
@@ -767,6 +963,7 @@ export function appendPlaygroundMessages(
       const encryptedContent = encryptSecret(msg.content, userKey);
       const encryptedReasoning =
         msg.reasoningContent !== null ? encryptSecret(msg.reasoningContent, userKey) : null;
+      const encryptedAttachments = encryptMessageAttachments(msg.attachments, userKey);
       const metricsJson = msg.metrics !== null ? JSON.stringify(msg.metrics) : null;
 
       insertStmt.run(
@@ -776,6 +973,7 @@ export function appendPlaygroundMessages(
         msg.role,
         encryptedContent,
         encryptedReasoning,
+        encryptedAttachments,
         msg.modelFullId,
         metricsJson,
         nowSec,
@@ -787,6 +985,7 @@ export function appendPlaygroundMessages(
         role: msg.role,
         content: msg.content,
         reasoningContent: msg.reasoningContent,
+        attachments: msg.attachments,
         modelFullId: msg.modelFullId,
         metrics: msg.metrics,
         createdAt: nowSec,

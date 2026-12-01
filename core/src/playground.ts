@@ -2,22 +2,32 @@ import type { DatabaseSync } from 'node:sqlite';
 import { redactSecretsInText, writeSystemLog } from './db.js';
 import type { UpstreamTlsOptions } from './nodes.js';
 import {
+  MAX_PLAYGROUND_ATTACHMENTS_PER_MESSAGE,
   MAX_PLAYGROUND_MESSAGE_CONTENT_LENGTH,
   MAX_PLAYGROUND_MESSAGE_REASONING_LENGTH,
+  MAX_PLAYGROUND_TOTAL_ATTACHMENT_BYTES,
   PlaygroundHistoryError,
   appendPlaygroundMessages,
   assertPlaygroundChatOwned,
   markChatGenerating,
+  sanitizePlaygroundAttachments,
+  sanitizePlaygroundImageDataUrl,
   updatePlaygroundChat,
   type PlaygroundChatSettings,
+  type PlaygroundImageAttachment,
   type PlaygroundMessageMetrics,
 } from './playground-history.js';
 import {
   computeTokensPerSec,
+  estimateMessagesPromptTokens,
   executeChatCompletions,
+  isModalityUnsupportedError,
   toSafeNonNegInt,
   type DrainingRegistry,
 } from './router.js';
+
+export const DEFAULT_PLAYGROUND_SYSTEM_PROMPT =
+  'Responde con precisión y honestidad. Si el usuario hace referencia a una imagen, captura o archivo adjunto, pero no ves ninguna imagen en el mensaje o no dispones de capacidad visual/multimodal, indícalo claramente y explica que no puedes verla en lugar de inventar o suponer su contenido.';
 
 const MAX_PLAYGROUND_SSE_BUFFER_CHARS = 1_048_576;
 const PLAYGROUND_TRUNCATION_NOTICE =
@@ -81,6 +91,175 @@ function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string,
       ...(extraHeaders ?? {}),
     },
   });
+}
+
+function resolveStructuredErrorCode(
+  httpStatus: number,
+  rawCode: unknown,
+  message: string,
+  bifrostCode?: unknown,
+): string | null {
+  const safeCodeRe = /^[a-z0-9._-]{1,64}$/i;
+  if (typeof bifrostCode === 'string') {
+    const trimmedBifrost = bifrostCode.trim();
+    if (safeCodeRe.test(trimmedBifrost)) {
+      return trimmedBifrost;
+    }
+  }
+  const codeStr = typeof rawCode === 'string' ? rawCode.trim() : '';
+  if (
+    codeStr === 'modality_not_supported' ||
+    isModalityUnsupportedError(message, codeStr || null)
+  ) {
+    return 'modality_not_supported';
+  }
+  if (httpStatus === 429 || codeStr === 'rate_limit_exceeded' || codeStr === 'quota_exceeded') {
+    return codeStr && safeCodeRe.test(codeStr) ? codeStr : 'rate_limit_exceeded';
+  }
+  if (codeStr.length > 0 && safeCodeRe.test(codeStr)) {
+    return codeStr;
+  }
+  return null;
+}
+
+function normalizePlaygroundMessages(rawMessages: unknown[]): {
+  upstreamMessages: Array<Record<string, unknown>>;
+  lastUserText: string;
+  lastUserAttachments: PlaygroundImageAttachment[];
+} {
+  const upstreamMessages: Array<Record<string, unknown>> = [];
+  let lastUserText = '';
+  let lastUserAttachments: PlaygroundImageAttachment[] = [];
+
+  for (const item of rawMessages) {
+    const rec = asRecord(item);
+    const role = typeof rec.role === 'string' ? rec.role.trim() : '';
+    if (!role) {
+      throw new PlaygroundHistoryError(
+        400,
+        'Each message in "messages" must include a valid "role".',
+      );
+    }
+
+    const extraAttachments = sanitizePlaygroundAttachments(rec.attachments);
+    const { attachments: _ignoredAttachments, ...rest } = rec;
+
+    const messageAttachments: PlaygroundImageAttachment[] = [];
+    const seenDataUrls = new Set<string>();
+    let totalBytes = 0;
+
+    const pushAttachment = (att: PlaygroundImageAttachment) => {
+      if (seenDataUrls.has(att.dataUrl)) return;
+      if (messageAttachments.length >= MAX_PLAYGROUND_ATTACHMENTS_PER_MESSAGE) {
+        throw new PlaygroundHistoryError(
+          400,
+          `A message may include at most ${MAX_PLAYGROUND_ATTACHMENTS_PER_MESSAGE} image attachments.`,
+        );
+      }
+      totalBytes += att.sizeBytes;
+      if (totalBytes > MAX_PLAYGROUND_TOTAL_ATTACHMENT_BYTES) {
+        throw new PlaygroundHistoryError(
+          400,
+          `Total image attachments exceed ${Math.floor(MAX_PLAYGROUND_TOTAL_ATTACHMENT_BYTES / 1024)} KiB per message.`,
+        );
+      }
+      seenDataUrls.add(att.dataUrl);
+      messageAttachments.push(att);
+    };
+
+    let extractedText = '';
+
+    if (Array.isArray(rec.content)) {
+      const normalizedParts: Array<Record<string, unknown>> = [];
+      const textChunks: string[] = [];
+
+      for (const rawPart of rec.content) {
+        const part = asRecord(rawPart);
+        const partType = typeof part.type === 'string' ? part.type.trim() : '';
+        if (partType === 'text') {
+          const textVal = typeof part.text === 'string' ? part.text : '';
+          if (textVal.length > 0) {
+            textChunks.push(textVal);
+            normalizedParts.push({ type: 'text', text: textVal });
+          }
+        } else if (partType === 'image_url') {
+          const imgObj = asRecord(part.image_url);
+          const sanitized = sanitizePlaygroundImageDataUrl(imgObj.url, imgObj.name);
+          const prevCount = messageAttachments.length;
+          pushAttachment(sanitized);
+          if (messageAttachments.length > prevCount) {
+            const detail =
+              imgObj.detail === 'auto' || imgObj.detail === 'low' || imgObj.detail === 'high'
+                ? imgObj.detail
+                : undefined;
+            normalizedParts.push({
+              type: 'image_url',
+              image_url: {
+                url: sanitized.dataUrl,
+                ...(detail ? { detail } : {}),
+              },
+            });
+          }
+        } else {
+          throw new PlaygroundHistoryError(
+            400,
+            `Unsupported content part type "${partType || 'unknown'}" in Playground message.`,
+          );
+        }
+      }
+
+      for (const att of extraAttachments) {
+        const prevCount = messageAttachments.length;
+        pushAttachment(att);
+        if (messageAttachments.length > prevCount) {
+          normalizedParts.push({
+            type: 'image_url',
+            image_url: { url: att.dataUrl },
+          });
+        }
+      }
+
+      extractedText = textChunks.join('\n');
+      upstreamMessages.push({
+        ...rest,
+        role,
+        content: normalizedParts.length > 0 ? normalizedParts : extractedText,
+      });
+    } else {
+      extractedText = typeof rec.content === 'string' ? rec.content : '';
+      for (const att of extraAttachments) {
+        pushAttachment(att);
+      }
+
+      if (messageAttachments.length > 0) {
+        const parts: Array<Record<string, unknown>> = [];
+        if (extractedText.length > 0) {
+          parts.push({ type: 'text', text: extractedText });
+        }
+        for (const att of messageAttachments) {
+          parts.push({ type: 'image_url', image_url: { url: att.dataUrl } });
+        }
+        upstreamMessages.push({
+          ...rest,
+          role,
+          content: parts,
+        });
+      } else {
+        upstreamMessages.push({
+          ...rest,
+          role,
+          content: extractedText,
+        });
+      }
+    }
+
+    if (role === 'user' && (extractedText.length > 0 || messageAttachments.length > 0)) {
+      lastUserText = extractedText;
+      lastUserAttachments = messageAttachments;
+    }
+  }
+
+  return { upstreamMessages, lastUserText, lastUserAttachments };
 }
 
 async function normalizeRouterErrorResponse(res: Response): Promise<Response> {
@@ -286,21 +465,39 @@ export async function handlePlaygroundChat(
     );
   }
 
-  // Build normalized messages list, prepending optional systemPrompt if provided
-  const messages: Array<Record<string, unknown>> = rawBody.messages.map((m) => ({
-    ...asRecord(m),
-  }));
+  // Normalize and validate multimodal messages (text + base64 image attachments)
+  let normalizedMsgs: {
+    upstreamMessages: Array<Record<string, unknown>>;
+    lastUserText: string;
+    lastUserAttachments: PlaygroundImageAttachment[];
+  };
+  try {
+    normalizedMsgs = normalizePlaygroundMessages(rawBody.messages);
+  } catch (err) {
+    if (err instanceof PlaygroundHistoryError) {
+      return jsonResponse({ error: err.message, code: 'invalid_messages' }, err.status);
+    }
+    throw err;
+  }
+
+  const messages: Array<Record<string, unknown>> = normalizedMsgs.upstreamMessages;
   const rawSystemPrompt = typeof rawBody.systemPrompt === 'string' ? rawBody.systemPrompt.trim() : '';
+  const hasExplicitSystemMsg = messages[0]?.role === 'system';
+  const useDefaultSystemPrompt = rawBody.useDefaultSystemPrompt !== false;
+
   if (rawSystemPrompt) {
     const first = messages[0];
     if (!first || first.role !== 'system' || first.content !== rawSystemPrompt) {
       messages.unshift({ role: 'system', content: rawSystemPrompt });
     }
+  } else if (!hasExplicitSystemMsg && useDefaultSystemPrompt) {
+    messages.unshift({ role: 'system', content: DEFAULT_PLAYGROUND_SYSTEM_PROMPT });
   }
-  const effectiveSystemPrompt =
+
+  const effectiveCustomSystemPrompt =
     rawSystemPrompt ||
-    (messages[0]?.role === 'system' && typeof messages[0].content === 'string'
-      ? messages[0].content.trim()
+    (hasExplicitSystemMsg && typeof messages[0]?.content === 'string'
+      ? String(messages[0].content).trim()
       : '');
 
   const persistAssistantMessageSafe = (
@@ -341,7 +538,7 @@ export async function handlePlaygroundChat(
       reasoningEffort,
       temperature: temperature ?? null,
       maxTokens: maxTokens ?? null,
-      systemPrompt: effectiveSystemPrompt.length > 0 ? effectiveSystemPrompt : null,
+      systemPrompt: effectiveCustomSystemPrompt.length > 0 ? effectiveCustomSystemPrompt : null,
     };
 
     try {
@@ -357,15 +554,7 @@ export async function handlePlaygroundChat(
         nowSec,
       );
 
-      let lastUserContent = '';
-      for (let i = rawBody.messages.length - 1; i >= 0; i--) {
-        const m = asRecord(rawBody.messages[i]);
-        if (m.role === 'user' && typeof m.content === 'string' && m.content.length > 0) {
-          lastUserContent = m.content;
-          break;
-        }
-      }
-      if (lastUserContent.length > 0) {
+      if (normalizedMsgs.lastUserText.length > 0 || normalizedMsgs.lastUserAttachments.length > 0) {
         appendPlaygroundMessages(
           db,
           masterKey,
@@ -373,7 +562,8 @@ export async function handlePlaygroundChat(
           boundChatId,
           {
             role: 'user',
-            content: lastUserContent,
+            content: normalizedMsgs.lastUserText,
+            attachments: normalizedMsgs.lastUserAttachments,
             modelFullId: modelRow.full_id,
           },
           nowSec,
@@ -467,11 +657,18 @@ export async function handlePlaygroundChat(
     const normalized = await normalizeRouterErrorResponse(routerRes);
     const cloned = normalized.clone();
     let errDetail = `HTTP ${routerRes.status}`;
+    let errCode: string | null = null;
     try {
       const errJson = (await cloned.json()) as Record<string, unknown>;
       if (typeof errJson.error === 'string' && errJson.error.length > 0) {
         errDetail = redactSecretsInText(errJson.error.slice(0, 240));
       }
+      errCode = resolveStructuredErrorCode(
+        routerRes.status,
+        errJson.code,
+        errDetail,
+        errJson.bifrost_code,
+      );
     } catch {
       // Ignore parse error
     }
@@ -485,11 +682,15 @@ export async function handlePlaygroundChat(
         modelFullId: modelRow.full_id,
         providerId: modelRow.provider_id,
         httpStatus: routerRes.status,
+        ...(errCode ? { errorCode: errCode } : {}),
       },
       Math.floor(nowFn() / 1000),
     );
     if (boundChatId) {
-      persistAssistantMessageSafe(errDetail, null, { error: errDetail });
+      persistAssistantMessageSafe(errDetail, null, {
+        error: errDetail,
+        ...(errCode ? { errorCode: errCode } : {}),
+      });
       markChatGenerating(boundChatId, false);
     }
     return normalized;
@@ -511,21 +712,10 @@ export async function handlePlaygroundChat(
     let generatedChars = 0;
     let assistantContentAcc = '';
     let assistantReasoningAcc = '';
+    let streamInlineErrorMsg: string | null = null;
+    let streamInlineErrorCode: string | null = null;
 
-    const estimatedPromptTokens = Math.max(
-      1,
-      Math.ceil(
-        messages.reduce((acc, m) => {
-          const content =
-            typeof m.content === 'string'
-              ? m.content
-              : Array.isArray(m.content)
-                ? JSON.stringify(m.content)
-                : '';
-          return acc + content.length + 12;
-        }, 0) / 4,
-      ),
-    );
+    const estimatedPromptTokens = Math.max(1, estimateMessagesPromptTokens(messages));
 
     let clientOpen = true;
     let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
@@ -675,6 +865,23 @@ export async function handlePlaygroundChat(
             return;
           }
 
+          if (parsed.error && typeof parsed.error === 'object' && !Array.isArray(parsed.error)) {
+            const errObj = asRecord(parsed.error);
+            const rawMsg =
+              typeof errObj.message === 'string' && errObj.message.trim().length > 0
+                ? errObj.message.trim()
+                : 'Upstream stream returned an error.';
+            streamInlineErrorMsg = redactSecretsInText(rawMsg).slice(0, 500);
+            const numericCode =
+              typeof errObj.code === 'number' && Number.isInteger(errObj.code) ? errObj.code : 400;
+            streamInlineErrorCode = resolveStructuredErrorCode(
+              numericCode,
+              errObj.code,
+              streamInlineErrorMsg,
+              errObj.bifrost_code,
+            );
+          }
+
           const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
           if (choices.length > 0) {
             const delta = asRecord(asRecord(choices[0]).delta);
@@ -792,8 +999,20 @@ export async function handlePlaygroundChat(
               persistAssistantMessageSafe(
                 assistantContentAcc,
                 assistantReasoningAcc.length > 0 ? assistantReasoningAcc : null,
-                finalMetrics,
+                streamInlineErrorMsg
+                  ? {
+                      ...(finalMetrics ?? {}),
+                      error: streamInlineErrorMsg,
+                      ...(streamInlineErrorCode ? { errorCode: streamInlineErrorCode } : {}),
+                    }
+                  : finalMetrics,
               );
+            } else if (streamInlineErrorMsg) {
+              persistAssistantMessageSafe(streamInlineErrorMsg, null, {
+                ...(finalMetrics ?? {}),
+                error: streamInlineErrorMsg,
+                ...(streamInlineErrorCode ? { errorCode: streamInlineErrorCode } : {}),
+              });
             } else {
               const emptyErr = 'Upstream closed stream without returning content.';
               persistAssistantMessageSafe(emptyErr, null, {
@@ -888,20 +1107,7 @@ export async function handlePlaygroundChat(
     const compDetails = asRecord(u.completion_tokens_details);
     const promptDetails = asRecord(u.prompt_tokens_details);
 
-    const estimatedNonStreamPrompt = Math.max(
-      1,
-      Math.ceil(
-        messages.reduce((acc, m) => {
-          const msgContent =
-            typeof m.content === 'string'
-              ? m.content
-              : Array.isArray(m.content)
-                ? JSON.stringify(m.content)
-                : '';
-          return acc + msgContent.length + 12;
-        }, 0) / 4,
-      ),
-    );
+    const estimatedNonStreamPrompt = Math.max(1, estimateMessagesPromptTokens(messages));
     const promptTokens =
       toSafeNonNegInt(u.prompt_tokens ?? u.promptTokens) || estimatedNonStreamPrompt;
     const completionTokens =
