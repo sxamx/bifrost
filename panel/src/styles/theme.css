@@ -2957,6 +2957,14 @@ select.input {
   border-color: rgba(244, 63, 94, 0.35);
 }
 
+.chat-bubble.assistant.has-modality-error {
+  border-color: var(--accent-border);
+}
+
+.chat-bubble.assistant.has-ratelimit-error {
+  border-color: rgba(245, 158, 11, 0.36);
+}
+
 .pg-turn-error {
   display: flex;
   flex-direction: column;
@@ -2999,6 +3007,392 @@ select.input {
   min-height: 540px;
   overflow: hidden;
   min-width: 0;
+  position: relative;
+  transition: border-color 0.14s ease;
+}
+
+.playground-chat-card.drag-active {
+  border-color: var(--accent);
+}
+
+.pg-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  background: rgba(9, 9, 11, 0.72);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  pointer-events: none;
+}
+
+[data-theme='light'] .pg-drop-overlay {
+  background: rgba(246, 246, 245, 0.82);
+}
+
+.pg-drop-overlay-inner {
+  width: 100%;
+  max-width: 380px;
+  padding: 24px 20px;
+  border-radius: var(--radius-lg);
+  border: 2px dashed var(--accent);
+  background: var(--panel);
+  box-shadow: var(--shadow-elevated);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  color: var(--fg);
+}
+
+.pg-drop-overlay-inner svg {
+  color: var(--accent);
+}
+
+.pg-default-sys-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+/* PG-MEDIA-01: Distinct structured error cards (modality vs 429 rate limit) */
+.pg-error-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 11px 13px;
+  border-radius: 9px;
+  font-size: 0.82rem;
+  line-height: 1.48;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.pg-error-card .btn,
+.pg-modality-warning .btn {
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  line-height: 1.3;
+  padding: 5px 10px;
+}
+
+.pg-error-card.modality {
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--fg);
+}
+
+.pg-error-card.rate-limit {
+  background: var(--partial-soft);
+  border: 1px solid rgba(245, 158, 11, 0.36);
+  color: var(--fg);
+}
+
+.pg-error-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pg-error-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  font-size: 0.84rem;
+}
+
+.pg-error-card.modality .pg-error-card-title {
+  color: var(--accent);
+}
+
+.pg-error-card.rate-limit .pg-error-card-title {
+  color: var(--partial);
+}
+
+.pg-error-code-pill {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+}
+
+.pg-error-code-pill.modality {
+  color: var(--accent);
+  border-color: var(--accent-border);
+}
+
+.pg-error-code-pill.rate-limit {
+  color: var(--partial);
+  border-color: rgba(245, 158, 11, 0.36);
+}
+
+.pg-error-card-desc {
+  margin: 0;
+  color: var(--sub);
+  font-size: 0.8rem;
+}
+
+.pg-error-card-detail {
+  font-size: 0.74rem;
+  color: var(--fg-3);
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+.pg-modality-warning {
+  margin: 0 16px 8px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--partial-soft);
+  border: 1px solid rgba(245, 158, 11, 0.34);
+  color: var(--fg);
+  font-size: 0.78rem;
+  line-height: 1.45;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pg-modality-warning strong {
+  color: var(--partial);
+}
+
+/* PG-MEDIA-01: Composer Attachment Strip & Message Bubble Thumbnails */
+.pg-composer-attachments {
+  padding: 8px 16px 6px;
+  border-top: 1px solid var(--line-faint);
+  background: var(--panel);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pg-composer-attachments-list {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pg-composer-thumb {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  overflow: hidden;
+  flex-shrink: 0;
+  transition: transform 0.14s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.14s ease;
+}
+
+.pg-composer-thumb:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.pg-composer-thumb.processing {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border-style: dashed;
+}
+
+.pg-composer-thumb-preview {
+  appearance: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  background: transparent;
+  cursor: pointer;
+}
+
+.pg-composer-thumb-preview img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.pg-composer-thumb-size {
+  position: absolute;
+  left: 3px;
+  right: 3px;
+  bottom: 3px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(9, 9, 11, 0.78);
+  color: #f4f4f6;
+  font-size: 9.5px;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.pg-composer-thumb-remove {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(9, 9, 11, 0.84);
+  color: #ffffff;
+  font-size: 12px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+  transition: background-color 0.12s ease, transform 0.1s ease;
+}
+
+.pg-composer-thumb-remove:hover {
+  background: var(--err);
+  border-color: var(--err);
+  transform: scale(1.06);
+}
+
+.pg-composer-attachments-meta {
+  font-size: 0.72rem;
+  color: var(--fg-3);
+  white-space: nowrap;
+}
+
+.pg-attach-btn {
+  min-width: 38px;
+  height: 38px;
+  padding: 0 9px;
+  align-self: flex-end;
+}
+
+.pg-attach-btn.has-files {
+  border-color: var(--accent-border);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.pg-msg-attachments-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pg-msg-attachment-thumb {
+  appearance: none;
+  padding: 0;
+  margin: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--panel);
+  overflow: hidden;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  max-width: 172px;
+  text-align: left;
+  transition: transform 0.14s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.14s ease,
+    box-shadow 0.14s ease;
+}
+
+.pg-msg-attachment-thumb:hover {
+  transform: translateY(-1px);
+  border-color: var(--accent);
+  box-shadow: var(--shadow-card);
+}
+
+.pg-msg-attachment-thumb:focus-visible,
+.pg-composer-thumb-preview:focus-visible,
+.pg-composer-thumb-remove:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.pg-msg-attachment-thumb img {
+  width: 100%;
+  height: 108px;
+  object-fit: cover;
+  display: block;
+  background: var(--bg);
+}
+
+.pg-msg-attachment-caption {
+  padding: 4px 7px;
+  font-size: 10px;
+  color: var(--sub);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-top: 1px solid var(--line);
+}
+
+/* Lightbox Modal */
+.pg-lightbox-card {
+  width: 100%;
+  max-width: min(860px, calc(100vw - 24px));
+  max-height: 90dvh;
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-elevated);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.pg-lightbox-header {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pg-lightbox-body {
+  padding: 14px;
+  background: var(--bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+}
+
+.pg-lightbox-body img {
+  max-width: 100%;
+  max-height: 74dvh;
+  border-radius: 7px;
+  display: block;
+  object-fit: contain;
 }
 
 .chat-messages-scroll {
@@ -3013,6 +3407,7 @@ select.input {
 
 .chat-bubble {
   max-width: 86%;
+  min-width: 0;
   border-radius: 12px;
   padding: 12px 15px;
   display: flex;

@@ -1,22 +1,70 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { api, ApiError } from '../api';
+import { api, ApiError, DEFAULT_PLAYGROUND_SYSTEM_PROMPT } from '../api';
 import type {
   PlaygroundChatMessage,
   PlaygroundChatSettings,
   PlaygroundChatSummary,
   PlaygroundChatTurn,
+  PlaygroundImageAttachment,
+  PlaygroundMessageContentPart,
   ProviderModelItem,
   ReasoningEffort,
 } from '../types';
+import {
+  MAX_PLAYGROUND_ATTACHMENTS,
+  MAX_PLAYGROUND_TOTAL_ATTACHMENT_BYTES,
+  PLAYGROUND_IMAGE_ACCEPT,
+  formatBytesCompact,
+  modelDeclaresImageInput,
+  preparePlaygroundImageFile,
+} from '../utils/playgroundImages';
 import { InfoTip } from './InfoTip';
 
-const DEFAULT_SYSTEM_PROMPT = 'Eres un asistente técnico claro, conciso y preciso.';
 const DEFAULT_TEMPERATURE = 0.7;
 const DEFAULT_MAX_TOKENS = 2048;
 const DEFAULT_REASONING_EFFORT: ReasoningEffort = 'none';
 
 interface DisplayChatTurn extends PlaygroundChatTurn {
   error?: string | null;
+  errorCode?: string | null;
+}
+
+interface PlaygroundErrorState {
+  message: string;
+  code?: string | null;
+  status?: number | null;
+}
+
+function extractPlaygroundError(err: unknown, fallback: string): PlaygroundErrorState {
+  if (err instanceof ApiError) {
+    const rawCode = err.data?.code ?? err.data?.bifrost_code;
+    return {
+      message: err.message || fallback,
+      code: typeof rawCode === 'string' && rawCode.trim().length > 0 ? rawCode.trim() : null,
+      status: err.status,
+    };
+  }
+  return {
+    message: err instanceof Error && err.message ? err.message : fallback,
+    code: null,
+    status: null,
+  };
+}
+
+function isModalityNotSupportedCode(code?: string | null): boolean {
+  return (code ?? '').trim().toLowerCase() === 'modality_not_supported';
+}
+
+function isRateLimitErrorState(code?: string | null, status?: number | null): boolean {
+  const c = (code ?? '').trim().toLowerCase();
+  return (
+    status === 429 ||
+    c === 'rate_limit' ||
+    c === 'rate_limit_exceeded' ||
+    c === 'quota_exceeded' ||
+    c === 'too_many_requests' ||
+    c === '429'
+  );
 }
 
 function renderInlineMarkdown(text: string): React.ReactNode[] {
@@ -116,6 +164,8 @@ function mapStoredMessageToTurn(msg: PlaygroundChatMessage): DisplayChatTurn {
     role: msg.role === 'assistant' ? 'assistant' : 'user',
     content: msg.content,
     reasoningContent: msg.reasoningContent ?? undefined,
+    attachments:
+      Array.isArray(msg.attachments) && msg.attachments.length > 0 ? msg.attachments : undefined,
     model: msg.modelFullId ?? undefined,
     ttftMs: m?.ttftMs ?? null,
     tokensPerSec: m?.tokensPerSec ?? null,
@@ -128,6 +178,7 @@ function mapStoredMessageToTurn(msg: PlaygroundChatMessage): DisplayChatTurn {
         }
       : undefined,
     error: m?.error ?? null,
+    errorCode: m?.errorCode ?? null,
     createdAt: msg.createdAt,
   };
 }
@@ -203,18 +254,28 @@ export const PlaygroundTab: React.FC = () => {
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(DEFAULT_REASONING_EFFORT);
   const [temperature, setTemperature] = useState(DEFAULT_TEMPERATURE);
   const [maxTokensInput, setMaxTokensInput] = useState(String(DEFAULT_MAX_TOKENS));
-  const [systemPrompt, setSystemPrompt] = useState(DEFAULT_SYSTEM_PROMPT);
+  const [systemPrompt, setSystemPrompt] = useState('');
+  const [useDefaultSystemPrompt, setUseDefaultSystemPrompt] = useState(true);
   const [paramsOpen, setParamsOpen] = useState(false);
 
-  // Chat Multi-Turn State
+  // Chat Multi-Turn & Multimodal Attachment State (PG-MEDIA-01)
   const [turns, setTurns] = useState<DisplayChatTurn[]>([]);
   const [promptInput, setPromptInput] = useState('');
+  const [pendingAttachments, setPendingAttachments] = useState<PlaygroundImageAttachment[]>([]);
+  const [processingImages, setProcessingImages] = useState(false);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [isDragActive, setIsDragActive] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<PlaygroundImageAttachment | null>(null);
   const [streamingContent, setStreamingContent] = useState<string | null>(null);
   const [streamingReasoning, setStreamingReasoning] = useState('');
   const [sending, setSending] = useState(false);
-  const [chatError, setChatError] = useState<string | null>(null);
+  const [chatError, setChatError] = useState<PlaygroundErrorState | null>(null);
 
   const scrollBoxRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
+  const processingImagesRef = useRef(false);
+  const attachmentEpochRef = useRef(0);
   const isNearBottomRef = useRef(true);
   const reqIdRef = useRef(0);
   const loadChatReqIdRef = useRef(0);
@@ -368,16 +429,22 @@ export const PlaygroundTab: React.FC = () => {
   }, [chatToDelete, clearModalOpen]);
 
   useEffect(() => {
-    if (!chatToDelete && !clearModalOpen) return;
+    if (!chatToDelete && !clearModalOpen && !lightboxImage) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !modalBusy) {
-        setChatToDelete(null);
-        setClearModalOpen(false);
+      if (e.key === 'Escape') {
+        if (lightboxImage) {
+          setLightboxImage(null);
+          return;
+        }
+        if (!modalBusy) {
+          setChatToDelete(null);
+          setClearModalOpen(false);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [chatToDelete, clearModalOpen, modalBusy]);
+  }, [chatToDelete, clearModalOpen, lightboxImage, modalBusy]);
 
   const applyChatSettings = useCallback((settings?: PlaygroundChatSettings | null) => {
     setReasoningEffort(settings?.reasoningEffort ?? DEFAULT_REASONING_EFFORT);
@@ -391,9 +458,7 @@ export const PlaygroundTab: React.FC = () => {
         ? String(settings.maxTokens)
         : String(DEFAULT_MAX_TOKENS)
     );
-    setSystemPrompt(
-      typeof settings?.systemPrompt === 'string' ? settings.systemPrompt : DEFAULT_SYSTEM_PROMPT
-    );
+    setSystemPrompt(typeof settings?.systemPrompt === 'string' ? settings.systemPrompt : '');
   }, []);
 
   const persistChatConfig = useCallback(
@@ -482,6 +547,9 @@ export const PlaygroundTab: React.FC = () => {
       setLoadingChatId(chatId);
       setChatError(null);
       setHistoryError(null);
+      attachmentEpochRef.current += 1;
+      setPendingAttachments([]);
+      setAttachmentError(null);
       try {
         const detail = await api.getPlaygroundChat(chatId);
         if (!isMountedRef.current || reqId !== loadChatReqIdRef.current) return;
@@ -599,7 +667,166 @@ export const PlaygroundTab: React.FC = () => {
     selectedModel && !modelsLoading && !currentModelObj
   );
   const supportsReasoning = Boolean(currentModelObj?.capabilities?.reasoning);
+  const supportsImageInput = modelDeclaresImageInput(currentModelObj);
+  const fallbackVisionModel =
+    models.find((m) => m.fullId !== selectedModel && modelDeclaresImageInput(m)) ?? null;
+  const totalPendingAttachmentBytes = pendingAttachments.reduce(
+    (acc, item) => acc + (item.sizeBytes || 0),
+    0
+  );
   const activeChat = chats.find((c) => c.id === activeChatId) ?? null;
+
+  const canAttachMoreImages =
+    !sending &&
+    !processingImages &&
+    !activeChatInProgress &&
+    !isSelectedModelDisabled &&
+    models.length > 0 &&
+    pendingAttachments.length < MAX_PLAYGROUND_ATTACHMENTS;
+
+  async function handleAddImageFiles(rawFiles: FileList | File[]) {
+    if (
+      processingImagesRef.current ||
+      sending ||
+      activeChatInProgress ||
+      isSelectedModelDisabled ||
+      models.length === 0
+    ) {
+      return;
+    }
+    const files = Array.from(rawFiles);
+    if (files.length === 0) return;
+
+    setAttachmentError(null);
+    setChatError(null);
+
+    const remainingSlots = MAX_PLAYGROUND_ATTACHMENTS - pendingAttachments.length;
+    if (remainingSlots <= 0) {
+      setAttachmentError(
+        `Solo puedes adjuntar hasta ${MAX_PLAYGROUND_ATTACHMENTS} imágenes por mensaje.`
+      );
+      return;
+    }
+
+    const toProcess = files.slice(0, remainingSlots);
+    const errors: string[] = [];
+    if (files.length > remainingSlots) {
+      const excess = files.length - remainingSlots;
+      errors.push(
+        `${excess === 1 ? 'Se omitió 1 imagen' : `Se omitieron ${excess} imágenes`}: el máximo es ${MAX_PLAYGROUND_ATTACHMENTS} por mensaje.`
+      );
+    }
+
+    const epoch = attachmentEpochRef.current;
+    processingImagesRef.current = true;
+    setProcessingImages(true);
+    try {
+      const existingDataUrls = new Set(pendingAttachments.map((a) => a.dataUrl));
+      let runningBytes = totalPendingAttachmentBytes;
+      const added: PlaygroundImageAttachment[] = [];
+
+      for (const file of toProcess) {
+        try {
+          const prepared = await preparePlaygroundImageFile(file);
+          if (!isMountedRef.current || attachmentEpochRef.current !== epoch) return;
+          if (existingDataUrls.has(prepared.dataUrl)) {
+            continue;
+          }
+          if (runningBytes + prepared.sizeBytes > MAX_PLAYGROUND_TOTAL_ATTACHMENT_BYTES) {
+            errors.push(
+              `No se pudo añadir «${prepared.name ?? 'imagen'}»: se supera el tope total de 2 MiB por mensaje.`
+            );
+            continue;
+          }
+          existingDataUrls.add(prepared.dataUrl);
+          runningBytes += prepared.sizeBytes;
+          added.push(prepared);
+        } catch (err) {
+          errors.push(
+            err instanceof Error ? err.message : 'No se pudo procesar una de las imágenes.'
+          );
+        }
+      }
+
+      if (!isMountedRef.current || attachmentEpochRef.current !== epoch) return;
+      if (added.length > 0) {
+        setPendingAttachments((prev) => [...prev, ...added].slice(0, MAX_PLAYGROUND_ATTACHMENTS));
+      }
+      if (errors.length > 0) {
+        setAttachmentError(errors.join(' '));
+      }
+    } finally {
+      processingImagesRef.current = false;
+      if (isMountedRef.current) {
+        setProcessingImages(false);
+      }
+    }
+  }
+
+  function handleRemovePendingAttachment(index: number) {
+    setPendingAttachments((prev) => prev.filter((_, idx) => idx !== index));
+    setAttachmentError(null);
+  }
+
+  function handleComposerPaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const items = e.clipboardData?.items;
+    if (!items || items.length === 0) return;
+
+    const pastedImages: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) {
+          pastedImages.push(file);
+        }
+      }
+    }
+    if (pastedImages.length === 0) return;
+
+    const plainText = e.clipboardData.getData('text/plain');
+    if (!plainText) {
+      e.preventDefault();
+    }
+    void handleAddImageFiles(pastedImages);
+  }
+
+  function handleDragEnter(e: React.DragEvent<HTMLElement>) {
+    if (!canAttachMoreImages || !e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current += 1;
+    if (!isDragActive) {
+      setIsDragActive(true);
+    }
+  }
+
+  function handleDragOver(e: React.DragEvent<HTMLElement>) {
+    if (!canAttachMoreImages || !e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'copy';
+  }
+
+  function handleDragLeave(e: React.DragEvent<HTMLElement>) {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDragActive(false);
+    }
+  }
+
+  function handleDrop(e: React.DragEvent<HTMLElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDragActive(false);
+    if (!canAttachMoreImages) return;
+    if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+      void handleAddImageFiles(e.dataTransfer.files);
+    }
+  }
 
   function handleCancelGeneration() {
     const partialText = streamTargetContentRef.current || streamDisplayedContentRef.current;
@@ -627,10 +854,15 @@ export const PlaygroundTab: React.FC = () => {
         },
       ]);
     }
-    setChatError('Generación cancelada.');
+    setChatError({ message: 'Generación cancelada.', code: null, status: null });
   }
 
   function buildCurrentSettings(overrides?: Partial<PlaygroundChatSettings>): PlaygroundChatSettings {
+    const rawPrompt =
+      overrides?.systemPrompt !== undefined ? overrides.systemPrompt : systemPrompt;
+    const normalizedPrompt = typeof rawPrompt === 'string' && rawPrompt.trim().length > 0
+      ? rawPrompt
+      : null;
     return {
       reasoningEffort: overrides?.reasoningEffort ?? reasoningEffort,
       temperature: overrides?.temperature !== undefined ? overrides.temperature : temperature,
@@ -638,8 +870,7 @@ export const PlaygroundTab: React.FC = () => {
         overrides?.maxTokens !== undefined
           ? overrides.maxTokens
           : parseClampedMaxTokens(maxTokensInput),
-      systemPrompt:
-        overrides?.systemPrompt !== undefined ? overrides.systemPrompt : systemPrompt,
+      systemPrompt: normalizedPrompt,
     };
   }
 
@@ -734,6 +965,9 @@ export const PlaygroundTab: React.FC = () => {
       setActiveChatInProgress(false);
       setTurns([]);
       setPromptInput('');
+      attachmentEpochRef.current += 1;
+      setPendingAttachments([]);
+      setAttachmentError(null);
       setRenamingChatId(null);
       if (typeof window !== 'undefined' && window.innerWidth <= 940) {
         setHistoryOpen(false);
@@ -799,6 +1033,9 @@ export const PlaygroundTab: React.FC = () => {
           activeChatIdRef.current = null;
           setActiveChatInProgress(false);
           setTurns([]);
+          attachmentEpochRef.current += 1;
+          setPendingAttachments([]);
+          setAttachmentError(null);
         }
       }
     } catch (err) {
@@ -824,6 +1061,9 @@ export const PlaygroundTab: React.FC = () => {
       activeChatIdRef.current = null;
       setActiveChatInProgress(false);
       setTurns([]);
+      attachmentEpochRef.current += 1;
+      setPendingAttachments([]);
+      setAttachmentError(null);
       setClearModalOpen(false);
     } catch (err) {
       if (!isMountedRef.current) return;
@@ -839,9 +1079,18 @@ export const PlaygroundTab: React.FC = () => {
     e.preventDefault();
     setChatError(null);
     setHistoryError(null);
+    setAttachmentError(null);
 
     const cleanPrompt = promptInput.trim();
-    if (!cleanPrompt || !selectedModel || isSelectedModelDisabled || sending || activeChatInProgress) {
+    const attachmentsToSend = [...pendingAttachments];
+    if (
+      (!cleanPrompt && attachmentsToSend.length === 0) ||
+      !selectedModel ||
+      isSelectedModelDisabled ||
+      sending ||
+      processingImages ||
+      activeChatInProgress
+    ) {
       return;
     }
 
@@ -849,35 +1098,60 @@ export const PlaygroundTab: React.FC = () => {
     const effectiveMaxTokens = parseClampedMaxTokens(maxTokensInput);
     setMaxTokensInput(String(effectiveMaxTokens));
     const effectiveReasoning: ReasoningEffort = supportsReasoning ? reasoningEffort : 'none';
+    const trimmedSystemPrompt = systemPrompt.trim();
     const currentSettings = buildCurrentSettings({
       maxTokens: effectiveMaxTokens,
       reasoningEffort: effectiveReasoning,
+      systemPrompt: trimmedSystemPrompt || null,
     });
 
+    const prevTurnCount = turns.length;
     const reqId = ++reqIdRef.current;
     const userTurn: DisplayChatTurn = {
       id: `u-${Date.now()}`,
       role: 'user',
       content: cleanPrompt,
+      attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
       createdAt: Date.now(),
     };
 
     const nextHistory = [...turns, userTurn];
     isNearBottomRef.current = true;
     cancelStreamSmoothing(false);
+    attachmentEpochRef.current += 1;
     setTurns(nextHistory);
     setPromptInput('');
+    setPendingAttachments([]);
     setSending(true);
     setStreamingReasoning('');
     setStreamingContent('');
 
-    const apiMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [];
-    if (systemPrompt.trim().length > 0) {
-      apiMessages.push({ role: 'system', content: systemPrompt.trim() });
+    const apiMessages: Array<{
+      role: 'system' | 'user' | 'assistant';
+      content: string | PlaygroundMessageContentPart[];
+      attachments?: PlaygroundImageAttachment[];
+    }> = [];
+    if (trimmedSystemPrompt.length > 0) {
+      apiMessages.push({ role: 'system', content: trimmedSystemPrompt });
     }
     for (const t of nextHistory) {
       if (t.role === 'assistant' && t.error && !t.content) continue;
-      apiMessages.push({ role: t.role, content: t.content });
+      if (t.attachments && t.attachments.length > 0) {
+        const parts: PlaygroundMessageContentPart[] = [];
+        if (t.content.length > 0) {
+          parts.push({ type: 'text', text: t.content });
+        }
+        for (const att of t.attachments) {
+          parts.push({ type: 'image_url', image_url: { url: att.dataUrl } });
+        }
+        apiMessages.push({
+          role: t.role,
+          content: parts,
+          attachments: t.attachments,
+        });
+      } else {
+        apiMessages.push({ role: t.role, content: t.content });
+      }
     }
 
     let targetChatId = activeChatId;
@@ -901,7 +1175,7 @@ export const PlaygroundTab: React.FC = () => {
       const controller = new AbortController();
       streamAbortRef.current = controller;
 
-      // HU-43b: Pass chatId directly; backend persists user turn + assistant/error & auto-title
+      // HU-43b + PG-MEDIA-01: Pass chatId, multimodal messages & useDefaultSystemPrompt
       const response = await api.streamPlaygroundChat(
         {
           model: selectedModel,
@@ -909,7 +1183,8 @@ export const PlaygroundTab: React.FC = () => {
           temperature,
           maxTokens: effectiveMaxTokens,
           reasoningEffort: effectiveReasoning,
-          systemPrompt,
+          ...(trimmedSystemPrompt ? { systemPrompt: trimmedSystemPrompt } : {}),
+          useDefaultSystemPrompt,
           chatId: targetChatId,
           stream: true,
         },
@@ -985,8 +1260,13 @@ export const PlaygroundTab: React.FC = () => {
       setSending(false);
       setActiveChatInProgress(false);
 
+      const parsedErr = extractPlaygroundError(
+        err,
+        'Error al completar la petición en el Playground.'
+      );
+
       if (targetChatId) {
-        // Check if backend already persisted the user turn + error message (HU-43b)
+        // Check if backend already persisted the new user turn + assistant/error message (HU-43b)
         try {
           const detail = await api.getPlaygroundChat(targetChatId);
           if (!isMountedRef.current || activeChatIdRef.current !== targetChatId) return;
@@ -996,21 +1276,27 @@ export const PlaygroundTab: React.FC = () => {
           const restored = detail.messages
             .filter((m) => m.role === 'user' || m.role === 'assistant')
             .map(mapStoredMessageToTurn);
-          if (restored.length > 0) {
+          const persistedNewTurn = running || restored.length > prevTurnCount;
+          if (persistedNewTurn) {
             setTurns(restored);
-            const hasPersistedError = restored.some((t) => Boolean(t.error));
+            const lastRestored = restored[restored.length - 1];
+            const hasPersistedError = Boolean(
+              lastRestored?.role === 'assistant' && (lastRestored.error || lastRestored.errorCode)
+            );
             if (!hasPersistedError && !running) {
-              setChatError(
-                err instanceof ApiError
-                  ? err.message
-                  : 'Error al completar la petición en el Playground.'
-              );
+              setChatError(parsedErr);
             }
             if (running) {
               startBackgroundPolling(targetChatId);
             }
             return;
           }
+          // Request failed before backend persisted the new turn: keep authoritative history and restore composer
+          setTurns(restored);
+          setPromptInput(cleanPrompt);
+          setPendingAttachments(attachmentsToSend);
+          setChatError(parsedErr);
+          return;
         } catch {
           // Fall back to local error display below
         }
@@ -1018,12 +1304,97 @@ export const PlaygroundTab: React.FC = () => {
 
       setTurns((prev) => prev.filter((t) => t.id !== userTurn.id));
       setPromptInput(cleanPrompt);
-      setChatError(
-        err instanceof ApiError
-          ? err.message
-          : 'Error al completar la petición en el Playground.'
+      setPendingAttachments(attachmentsToSend);
+      setChatError(parsedErr);
+    }
+  }
+
+  function renderStructuredErrorCard(errState: PlaygroundErrorState) {
+    if (isModalityNotSupportedCode(errState.code)) {
+      return (
+        <div className="pg-error-card modality" role="alert">
+          <div className="pg-error-card-head">
+            <span className="pg-error-card-title">
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="3" y="3" width="18" height="18" rx="2" />
+                <path d="m2 2 20 20" />
+                <path d="M10.4 10.4a2 2 0 1 0 3.2 2.4" />
+                <path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L14 13" />
+              </svg>
+              Modalidad no soportada por este modelo
+            </span>
+            <code className="pg-error-code-pill modality">modality_not_supported</code>
+          </div>
+          <p className="pg-error-card-desc">
+            Este modelo o despliegue no acepta entradas multimedia (imágenes). Cambia a un modelo
+            con capacidad de visión o envía el mensaje sin imágenes adjuntas. Tus claves no fueron
+            penalizadas.
+          </p>
+          {errState.message ? (
+            <span className="pg-error-card-detail mono">{errState.message}</span>
+          ) : null}
+          {fallbackVisionModel ? (
+            <div style={{ marginTop: 4 }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={sending || activeChatInProgress}
+                onClick={() => handleModelChange(fallbackVisionModel.fullId)}
+              >
+                Cambiar a {fallbackVisionModel.name} (Visión)
+              </button>
+            </div>
+          ) : null}
+        </div>
       );
     }
+
+    if (isRateLimitErrorState(errState.code, errState.status)) {
+      return (
+        <div className="pg-error-card rate-limit" role="alert">
+          <div className="pg-error-card-head">
+            <span className="pg-error-card-title">
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 7v5l3 2" />
+              </svg>
+              Límite de cuota o frecuencia alcanzado (429)
+            </span>
+            <code className="pg-error-code-pill rate-limit">
+              {errState.code || '429 rate_limit'}
+            </code>
+          </div>
+          <p className="pg-error-card-desc">{errState.message}</p>
+        </div>
+      );
+    }
+
+    return (
+      <div className="pg-turn-error" role="alert">
+        <strong style={{ fontSize: '0.8rem' }}>Error al generar respuesta:</strong>
+        <span>{errState.message}</span>
+      </div>
+    );
   }
 
   return (
@@ -1284,7 +1655,41 @@ export const PlaygroundTab: React.FC = () => {
         </aside>
 
         {/* Right Main Area: Compact Controls Bar + Chat Stream */}
-        <section className="playground-chat-card" aria-label="Conversación del Playground">
+        <section
+          className={`playground-chat-card${isDragActive ? ' drag-active' : ''}`}
+          aria-label="Conversación del Playground"
+          onDragEnter={handleDragEnter}
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+          onDrop={handleDrop}
+        >
+          {isDragActive ? (
+            <div className="pg-drop-overlay" aria-live="polite">
+              <div className="pg-drop-overlay-inner">
+                <svg
+                  width="26"
+                  height="26"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect x="3" y="3" width="18" height="18" rx="2" />
+                  <circle cx="9" cy="9" r="2" />
+                  <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" />
+                </svg>
+                <strong>Suelta tus imágenes aquí</strong>
+                <span className="field-hint">
+                  JPG, PNG, WebP o GIF · máx. {MAX_PLAYGROUND_ATTACHMENTS} por mensaje (compresión
+                  automática ≤ 512 KiB)
+                </span>
+              </div>
+            </div>
+          ) : null}
+
           {/* Top Compact Model & Parameters Strip */}
           <div className="pg-toolbar">
             <div className="pg-toolbar-row">
@@ -1324,6 +1729,22 @@ export const PlaygroundTab: React.FC = () => {
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 {isSelectedModelDisabled ? (
                   <span className="status-badge error">Modelo deshabilitado</span>
+                ) : currentModelObj ? (
+                  supportsImageInput ? (
+                    <span
+                      className="meta-tag verified"
+                      title="Este modelo declara soporte de imágenes en modalities.input"
+                    >
+                      Visión
+                    </span>
+                  ) : (
+                    <span
+                      className="meta-tag"
+                      title="Este modelo no declara soporte de imágenes en modalities.input"
+                    >
+                      Solo texto
+                    </span>
+                  )
                 ) : null}
                 <span className="meta-tag mono" title="Temperatura y tope de salida activos">
                   T={temperature.toFixed(1)} · {parseClampedMaxTokens(maxTokensInput)} tok
@@ -1439,16 +1860,43 @@ export const PlaygroundTab: React.FC = () => {
                 <div className="field" style={{ marginTop: 10 }}>
                   <label htmlFor="pg-system-prompt" className="field-label">
                     Instrucción de sistema (System Prompt)
+                    <InfoTip
+                      text={`Si dejas este campo vacío, Bifrost inyecta automáticamente un prompt honesto anti-alucinación para evitar que modelos sin visión inventen el contenido de imágenes: «${DEFAULT_PLAYGROUND_SYSTEM_PROMPT}»`}
+                    />
                   </label>
                   <textarea
                     id="pg-system-prompt"
                     rows={2}
                     className="input"
                     style={{ resize: 'vertical' }}
+                    placeholder={
+                      useDefaultSystemPrompt
+                        ? `Vacío → activo automáticamente: «${DEFAULT_PLAYGROUND_SYSTEM_PROMPT}»`
+                        : 'Sin instrucción de sistema (se enviará sin mensaje system)…'
+                    }
                     value={systemPrompt}
                     disabled={sending || activeChatInProgress}
                     onChange={(e) => handleSystemPromptChange(e.target.value)}
                   />
+                  {systemPrompt.trim().length === 0 ? (
+                    <div className="pg-default-sys-row">
+                      <label className="checkbox-row" style={{ fontSize: '0.78rem' }}>
+                        <input
+                          type="checkbox"
+                          checked={useDefaultSystemPrompt}
+                          disabled={sending || activeChatInProgress}
+                          onChange={(e) => setUseDefaultSystemPrompt(e.target.checked)}
+                        />
+                        <span>Usar prompt anti-alucinación por defecto si está vacío</span>
+                      </label>
+                      <span
+                        className={`meta-tag${useDefaultSystemPrompt ? ' verified' : ''}`}
+                        style={{ fontSize: '0.7rem' }}
+                      >
+                        {useDefaultSystemPrompt ? 'Activo automáticamente' : 'Desactivado'}
+                      </span>
+                    </div>
+                  ) : null}
                 </div>
               </div>
             ) : null}
@@ -1504,10 +1952,25 @@ export const PlaygroundTab: React.FC = () => {
               </div>
             ) : (
               <>
-                {turns.map((turn) => (
+                {turns.map((turn) => {
+                  const hasTurnError = Boolean(turn.error || turn.errorCode);
+                  const turnErrorClass = hasTurnError
+                    ? isModalityNotSupportedCode(turn.errorCode)
+                      ? ' has-modality-error'
+                      : isRateLimitErrorState(turn.errorCode, null)
+                        ? ' has-ratelimit-error'
+                        : ' has-error'
+                    : '';
+                  const errMessageForCard = turn.error || turn.content || '';
+                  const isContentDuplicateOfError =
+                    hasTurnError &&
+                    turn.content.trim().length > 0 &&
+                    (!turn.error || turn.content.trim() === turn.error.trim());
+
+                  return (
                   <div
                     key={turn.id}
-                    className={`chat-bubble ${turn.role}${turn.error ? ' has-error' : ''}`}
+                    className={`chat-bubble ${turn.role}${turnErrorClass}`}
                   >
                     {turn.reasoningContent ? (
                       <details
@@ -1529,16 +1992,48 @@ export const PlaygroundTab: React.FC = () => {
                       </details>
                     ) : null}
 
-                    {turn.error ? (
-                      <div className="pg-turn-error" role="alert">
-                        <strong style={{ fontSize: '0.8rem' }}>
-                          Error al generar respuesta:
-                        </strong>
-                        <span>{turn.error}</span>
+                    {hasTurnError
+                      ? renderStructuredErrorCard({
+                          message: errMessageForCard,
+                          code: turn.errorCode ?? null,
+                          status: null,
+                        })
+                      : null}
+
+                    {turn.attachments && turn.attachments.length > 0 ? (
+                      <div
+                        className="pg-msg-attachments-grid"
+                        aria-label={`${turn.attachments.length} ${
+                          turn.attachments.length === 1 ? 'imagen adjunta' : 'imágenes adjuntas'
+                        }`}
+                      >
+                        {turn.attachments.map((att, attIdx) => (
+                          <button
+                            key={`${turn.id}-att-${attIdx}`}
+                            type="button"
+                            className="pg-msg-attachment-thumb"
+                            onClick={() => setLightboxImage(att)}
+                            title={
+                              att.name
+                                ? `Ampliar ${att.name} (${formatBytesCompact(att.sizeBytes)})`
+                                : `Ampliar imagen adjunta (${formatBytesCompact(att.sizeBytes)})`
+                            }
+                          >
+                            <img
+                              src={att.dataUrl}
+                              alt={att.name ?? `Imagen adjunta ${attIdx + 1}`}
+                              loading="lazy"
+                            />
+                            <span className="pg-msg-attachment-caption mono">
+                              {att.name ? `${att.name} · ` : ''}
+                              {formatBytesCompact(att.sizeBytes)}
+                            </span>
+                          </button>
+                        ))}
                       </div>
                     ) : null}
 
-                    {turn.content ? (
+                    {turn.content && !isContentDuplicateOfError ? (
                       turn.role === 'assistant' ? (
                         <SimpleMarkdown text={turn.content} />
                       ) : (
@@ -1548,7 +2043,7 @@ export const PlaygroundTab: React.FC = () => {
                       )
                     ) : null}
 
-                    {turn.role === 'assistant' && !turn.error ? (
+                    {turn.role === 'assistant' && !hasTurnError ? (
                       <div className="chat-telemetry-bar">
                         {turn.model ? <span>{turn.model}</span> : null}
                         {turn.ttftMs !== null && turn.ttftMs !== undefined ? (
@@ -1573,7 +2068,8 @@ export const PlaygroundTab: React.FC = () => {
                       </div>
                     ) : null}
                   </div>
-                ))}
+                  );
+                })}
 
                 {streamingContent !== null ? (
                   <div className="chat-bubble assistant">
@@ -1620,14 +2116,157 @@ export const PlaygroundTab: React.FC = () => {
               </>
             )}
 
-            {chatError ? (
-              <div className="alert alert-error" role="alert">
-                <span>{chatError}</span>
-              </div>
-            ) : null}
+            {chatError ? renderStructuredErrorCard(chatError) : null}
           </div>
 
+          {pendingAttachments.length > 0 && currentModelObj && !supportsImageInput ? (
+            <div className="pg-modality-warning" role="status">
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <strong>Modelo sin visión declarada:</strong>{' '}
+                <code className="mono">{currentModelObj.name}</code> no declara{' '}
+                <code className="mono">image</code> en <code className="mono">modalities.input</code>.
+                Al enviar fotos podría responder <code className="mono">modality_not_supported</code>{' '}
+                o indicar que no puede ver la imagen.
+              </div>
+              {fallbackVisionModel ? (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={sending || activeChatInProgress}
+                  onClick={() => handleModelChange(fallbackVisionModel.fullId)}
+                >
+                  Usar {fallbackVisionModel.name}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
+          {attachmentError ? (
+            <div
+              className="alert alert-error"
+              role="alert"
+              style={{ margin: '0 16px 8px', padding: '8px 11px', fontSize: '0.78rem' }}
+            >
+              <span style={{ flex: 1 }}>{attachmentError}</span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                style={{ minHeight: 22, padding: '0 6px' }}
+                onClick={() => setAttachmentError(null)}
+                aria-label="Cerrar aviso de adjunto"
+              >
+                ×
+              </button>
+            </div>
+          ) : null}
+
+          {pendingAttachments.length > 0 || processingImages ? (
+            <div className="pg-composer-attachments" aria-label="Imágenes listas para enviar">
+              <div className="pg-composer-attachments-list">
+                {pendingAttachments.map((att, idx) => (
+                  <div key={`pending-att-${idx}-${att.sizeBytes}`} className="pg-composer-thumb">
+                    <button
+                      type="button"
+                      className="pg-composer-thumb-preview"
+                      onClick={() => setLightboxImage(att)}
+                      title={
+                        att.name
+                          ? `Vista previa: ${att.name} (${formatBytesCompact(att.sizeBytes)})`
+                          : `Vista previa (${formatBytesCompact(att.sizeBytes)})`
+                      }
+                    >
+                      <img src={att.dataUrl} alt={att.name ?? `Imagen ${idx + 1}`} />
+                    </button>
+                    <span className="pg-composer-thumb-size mono">
+                      {formatBytesCompact(att.sizeBytes)}
+                    </span>
+                    <button
+                      type="button"
+                      className="pg-composer-thumb-remove"
+                      aria-label={`Quitar imagen ${att.name ?? idx + 1}`}
+                      title="Quitar imagen"
+                      disabled={sending}
+                      onClick={() => handleRemovePendingAttachment(idx)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+                {processingImages ? (
+                  <div className="pg-composer-thumb processing" role="status">
+                    <div
+                      className="spinner"
+                      style={{ width: 16, height: 16, borderWidth: 2 }}
+                      aria-hidden="true"
+                    />
+                    <span style={{ fontSize: '0.68rem', color: 'var(--sub)' }}>Optimizando…</span>
+                  </div>
+                ) : null}
+              </div>
+              <span className="pg-composer-attachments-meta mono">
+                {pendingAttachments.length}/{MAX_PLAYGROUND_ATTACHMENTS}{' '}
+                {pendingAttachments.length === 1 ? 'imagen' : 'imágenes'} ·{' '}
+                {formatBytesCompact(totalPendingAttachmentBytes)} / 2 MiB
+              </span>
+            </div>
+          ) : null}
+
           <form onSubmit={handleSendMessage} className="chat-composer">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept={PLAYGROUND_IMAGE_ACCEPT}
+              multiple
+              hidden
+              onChange={(e) => {
+                if (e.target.files && e.target.files.length > 0) {
+                  void handleAddImageFiles(e.target.files);
+                }
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              className={`btn btn-secondary pg-attach-btn${
+                pendingAttachments.length > 0 ? ' has-files' : ''
+              }`}
+              disabled={
+                sending ||
+                processingImages ||
+                activeChatInProgress ||
+                models.length === 0 ||
+                isSelectedModelDisabled ||
+                pendingAttachments.length >= MAX_PLAYGROUND_ATTACHMENTS
+              }
+              onClick={() => fileInputRef.current?.click()}
+              title={
+                pendingAttachments.length >= MAX_PLAYGROUND_ATTACHMENTS
+                  ? `Máximo ${MAX_PLAYGROUND_ATTACHMENTS} imágenes por mensaje alcanzado`
+                  : 'Adjuntar imágenes (también puedes pegar con Ctrl+V o arrastrar y soltar)'
+              }
+              aria-label="Adjuntar imágenes"
+            >
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="3" y="3" width="18" height="18" rx="2" />
+                <circle cx="9" cy="9" r="2" />
+                <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" />
+              </svg>
+              {pendingAttachments.length > 0 ? (
+                <span className="mono" style={{ fontSize: '0.72rem' }}>
+                  {pendingAttachments.length}/{MAX_PLAYGROUND_ATTACHMENTS}
+                </span>
+              ) : null}
+            </button>
             <textarea
               rows={2}
               className="input"
@@ -1639,11 +2278,12 @@ export const PlaygroundTab: React.FC = () => {
                     ? 'Este modelo está deshabilitado. Selecciona un modelo activo arriba…'
                     : activeChatInProgress
                       ? 'Esperando a que termine la respuesta en segundo plano…'
-                      : 'Escribe tu prompt aquí (Ctrl+Enter o botón Enviar)…'
+                      : 'Escribe tu prompt, pega imágenes (Ctrl+V) o arrástralas aquí…'
               }
               value={promptInput}
               disabled={sending || activeChatInProgress || models.length === 0 || isSelectedModelDisabled}
               onChange={(e) => setPromptInput(e.target.value)}
+              onPaste={handleComposerPaste}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
                   void handleSendMessage(e);
@@ -1665,9 +2305,10 @@ export const PlaygroundTab: React.FC = () => {
                 className="btn btn-primary"
                 disabled={
                   activeChatInProgress ||
+                  processingImages ||
                   models.length === 0 ||
                   isSelectedModelDisabled ||
-                  !promptInput.trim()
+                  (!promptInput.trim() && pendingAttachments.length === 0)
                 }
               >
                 {activeChatInProgress ? 'Generando…' : 'Enviar'}
@@ -1676,6 +2317,52 @@ export const PlaygroundTab: React.FC = () => {
           </form>
         </section>
       </div>
+
+      {/* Image Attachment Lightbox Preview Modal */}
+      {lightboxImage ? (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Vista ampliada de imagen adjunta"
+          onClick={() => setLightboxImage(null)}
+        >
+          <div className="pg-lightbox-card" onClick={(e) => e.stopPropagation()}>
+            <div className="pg-lightbox-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                <strong
+                  style={{
+                    fontSize: '0.86rem',
+                    color: 'var(--fg)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {lightboxImage.name || 'Imagen adjunta'}
+                </strong>
+                <span className="meta-tag mono">
+                  {lightboxImage.mimeType.replace('image/', '').toUpperCase()} ·{' '}
+                  {formatBytesCompact(lightboxImage.sizeBytes)}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setLightboxImage(null)}
+              >
+                Cerrar
+              </button>
+            </div>
+            <div className="pg-lightbox-body">
+              <img
+                src={lightboxImage.dataUrl}
+                alt={lightboxImage.name || 'Imagen adjunta ampliada'}
+              />
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* Confirm Delete Single Chat Modal */}
       {chatToDelete ? (
