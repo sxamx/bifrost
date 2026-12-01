@@ -48,6 +48,8 @@ import type {
   PlaygroundChatResponse,
   PlaygroundChatSettings,
   PlaygroundChatSummary,
+  PlaygroundImageAttachment,
+  PlaygroundImageMimeType,
   PlaygroundMessageMetrics,
   PlaygroundMessageRole,
   ProviderAdaptiveQuota,
@@ -84,6 +86,9 @@ import type {
   SystemUpdateStatus,
   UptimeDayCell,
 } from './types';
+
+export const DEFAULT_PLAYGROUND_SYSTEM_PROMPT =
+  'Responde con precisión y honestidad. Si el usuario hace referencia a una imagen, captura o archivo adjunto, pero no ves ninguna imagen en el mensaje o no dispones de capacidad visual/multimodal, indícalo claramente y explica que no puedes verla en lugar de inventar o suponer su contenido.';
 
 export class ApiError extends Error {
   public readonly status: number;
@@ -1300,6 +1305,9 @@ export const api = {
     if (typeof input.systemPrompt === 'string') {
       payload.systemPrompt = input.systemPrompt;
     }
+    if (typeof input.useDefaultSystemPrompt === 'boolean') {
+      payload.useDefaultSystemPrompt = input.useDefaultSystemPrompt;
+    }
     if (typeof input.chatId === 'string' && input.chatId.trim().length > 0) {
       payload.chatId = input.chatId.trim();
     }
@@ -1335,6 +1343,17 @@ export const api = {
               errJson.message ??
               errMsg
           );
+          const resolvedCode =
+            nestedErr?.bifrost_code ??
+            errJson.bifrost_code ??
+            nestedErr?.code ??
+            errJson.code;
+          if (resolvedCode !== undefined && resolvedCode !== null) {
+            errPayload.code = resolvedCode;
+          }
+          if (typeof nestedErr?.type === 'string' && errPayload.type === undefined) {
+            errPayload.type = nestedErr.type;
+          }
         }
       } catch {
         // Keep HTTP status fallback
@@ -1366,6 +1385,102 @@ export const api = {
       let promptTokens = 0;
       let completionTokens = 0;
       let reasoningTokens = 0;
+      let streamError: {
+        message: string;
+        status: number;
+        code?: unknown;
+        type?: string;
+      } | null = null;
+
+      const processSseLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) return;
+        const dataStr = line.slice(5).trim();
+        if (!dataStr || dataStr === '[DONE]') return;
+
+        try {
+          const evt = JSON.parse(dataStr) as Record<string, unknown>;
+          if (evt.error && typeof evt.error === 'object' && !Array.isArray(evt.error)) {
+            const errObj = asRecord(evt.error);
+            const errMsg =
+              typeof errObj.message === 'string' && errObj.message.trim().length > 0
+                ? errObj.message.trim()
+                : 'Error en la respuesta del proveedor.';
+            const errCode = errObj.bifrost_code ?? errObj.code;
+            const errType = typeof errObj.type === 'string' ? errObj.type : undefined;
+            const numericStatus =
+              typeof errObj.status === 'number' &&
+              Number.isInteger(errObj.status) &&
+              errObj.status >= 400 &&
+              errObj.status < 600
+                ? errObj.status
+                : typeof errObj.code === 'number' &&
+                    Number.isInteger(errObj.code) &&
+                    errObj.code >= 400 &&
+                    errObj.code < 600
+                  ? errObj.code
+                  : 400;
+            streamError = {
+              message: errMsg,
+              status: numericStatus,
+              code: errCode,
+              type: errType,
+            };
+            return;
+          }
+
+          if (typeof evt.ttftMs === 'number' || typeof evt.ttft_ms === 'number') {
+            serverTtft = asNum(evt.ttftMs ?? evt.ttft_ms);
+          }
+          if (
+            typeof evt.tokensPerSec === 'number' ||
+            typeof evt.tokens_per_sec === 'number'
+          ) {
+            serverTps = asNum(evt.tokensPerSec ?? evt.tokens_per_sec);
+          }
+          if (evt.usage && typeof evt.usage === 'object') {
+            const u = asRecord(evt.usage);
+            promptTokens = asNum(u.prompt_tokens ?? u.promptTokens, promptTokens);
+            completionTokens = asNum(
+              u.completion_tokens ?? u.completionTokens,
+              completionTokens
+            );
+            const details = asRecord(u.completion_tokens_details);
+            reasoningTokens = asNum(
+              u.reasoning_tokens ?? u.reasoningTokens ?? details.reasoning_tokens,
+              reasoningTokens
+            );
+          }
+
+          const choices = Array.isArray(evt.choices) ? evt.choices : [];
+          if (choices.length > 0) {
+            const delta = asRecord(asRecord(choices[0]).delta);
+            const deltaText = typeof delta.content === 'string' ? delta.content : '';
+            const deltaReasoning =
+              typeof delta.reasoning_content === 'string'
+                ? delta.reasoning_content
+                : typeof delta.reasoning === 'string'
+                  ? delta.reasoning
+                  : '';
+            if (deltaText || deltaReasoning) {
+              if (firstTokenMs === null) {
+                firstTokenMs = Math.round(performance.now() - startedMs);
+              }
+              contentAcc += deltaText;
+              reasoningAcc += deltaReasoning;
+              onDelta?.(contentAcc, reasoningAcc);
+            }
+          } else if (typeof evt.delta === 'string') {
+            if (firstTokenMs === null) {
+              firstTokenMs = Math.round(performance.now() - startedMs);
+            }
+            contentAcc += evt.delta;
+            onDelta?.(contentAcc, reasoningAcc);
+          }
+        } catch {
+          // Ignore malformed SSE comment/chunk
+        }
+      };
 
       while (true) {
         const { done, value } = await reader.read();
@@ -1375,65 +1490,33 @@ export const api = {
         buffer = lines.pop() ?? '';
 
         for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
-          const dataStr = line.slice(5).trim();
-          if (!dataStr || dataStr === '[DONE]') continue;
-
-          try {
-            const evt = JSON.parse(dataStr) as Record<string, unknown>;
-            if (typeof evt.ttftMs === 'number' || typeof evt.ttft_ms === 'number') {
-              serverTtft = asNum(evt.ttftMs ?? evt.ttft_ms);
-            }
-            if (
-              typeof evt.tokensPerSec === 'number' ||
-              typeof evt.tokens_per_sec === 'number'
-            ) {
-              serverTps = asNum(evt.tokensPerSec ?? evt.tokens_per_sec);
-            }
-            if (evt.usage && typeof evt.usage === 'object') {
-              const u = asRecord(evt.usage);
-              promptTokens = asNum(u.prompt_tokens ?? u.promptTokens, promptTokens);
-              completionTokens = asNum(
-                u.completion_tokens ?? u.completionTokens,
-                completionTokens
-              );
-              const details = asRecord(u.completion_tokens_details);
-              reasoningTokens = asNum(
-                u.reasoning_tokens ?? u.reasoningTokens ?? details.reasoning_tokens,
-                reasoningTokens
-              );
-            }
-
-            const choices = Array.isArray(evt.choices) ? evt.choices : [];
-            if (choices.length > 0) {
-              const delta = asRecord(asRecord(choices[0]).delta);
-              const deltaText = typeof delta.content === 'string' ? delta.content : '';
-              const deltaReasoning =
-                typeof delta.reasoning_content === 'string'
-                  ? delta.reasoning_content
-                  : typeof delta.reasoning === 'string'
-                    ? delta.reasoning
-                    : '';
-              if (deltaText || deltaReasoning) {
-                if (firstTokenMs === null) {
-                  firstTokenMs = Math.round(performance.now() - startedMs);
-                }
-                contentAcc += deltaText;
-                reasoningAcc += deltaReasoning;
-                onDelta?.(contentAcc, reasoningAcc);
-              }
-            } else if (typeof evt.delta === 'string') {
-              if (firstTokenMs === null) {
-                firstTokenMs = Math.round(performance.now() - startedMs);
-              }
-              contentAcc += evt.delta;
-              onDelta?.(contentAcc, reasoningAcc);
-            }
-          } catch {
-            // Ignore malformed SSE comment/chunk
-          }
+          processSseLine(rawLine);
         }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim().length > 0) {
+        for (const rawLine of buffer.split('\n')) {
+          processSseLine(rawLine);
+        }
+      }
+
+      if (streamError) {
+        const errInfo: {
+          message: string;
+          status: number;
+          code?: unknown;
+          type?: string;
+        } = streamError;
+        const errData: Record<string, unknown> = {
+          error: errInfo.message,
+        };
+        if (errInfo.code !== undefined && errInfo.code !== null) {
+          errData.code = errInfo.code;
+        }
+        if (errInfo.type !== undefined) {
+          errData.type = errInfo.type;
+        }
+        throw new ApiError(errInfo.message, errInfo.status, errData);
       }
 
       const elapsedSec = Math.max(0.05, (performance.now() - startedMs) / 1000);
@@ -3121,7 +3204,58 @@ function normalizePlaygroundMessageMetrics(raw: unknown): PlaygroundMessageMetri
     out.error = typeof r.error === 'string' && r.error.length > 0 ? r.error : null;
     hasAny = true;
   }
+  if ('errorCode' in r || 'error_code' in r) {
+    const rawCode = r.errorCode ?? r.error_code;
+    out.errorCode =
+      typeof rawCode === 'string' && rawCode.trim().length > 0 ? rawCode.trim() : null;
+    hasAny = true;
+  }
   return hasAny ? out : null;
+}
+
+const VALID_PLAYGROUND_IMAGE_MIME_TYPES = new Set<PlaygroundImageMimeType>([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+]);
+
+function normalizePlaygroundImageAttachment(raw: unknown): PlaygroundImageAttachment | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = asRecord(raw);
+  const rawDataUrl =
+    typeof r.dataUrl === 'string'
+      ? r.dataUrl.trim()
+      : typeof r.data_url === 'string'
+        ? r.data_url.trim()
+        : typeof r.url === 'string'
+          ? r.url.trim()
+          : '';
+  if (!rawDataUrl.startsWith('data:image/')) return null;
+
+  const rawMime =
+    typeof r.mimeType === 'string'
+      ? r.mimeType.trim().toLowerCase()
+      : typeof r.mime_type === 'string'
+        ? r.mime_type.trim().toLowerCase()
+        : /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(rawDataUrl)?.[1]?.toLowerCase() ?? '';
+  if (!VALID_PLAYGROUND_IMAGE_MIME_TYPES.has(rawMime as PlaygroundImageMimeType)) {
+    return null;
+  }
+
+  const sizeBytesRaw = r.sizeBytes ?? r.size_bytes;
+  const sizeBytes =
+    typeof sizeBytesRaw === 'number' && Number.isFinite(sizeBytesRaw) && sizeBytesRaw >= 0
+      ? sizeBytesRaw
+      : 0;
+
+  return {
+    type: 'image',
+    dataUrl: rawDataUrl,
+    mimeType: rawMime as PlaygroundImageMimeType,
+    name: typeof r.name === 'string' && r.name.trim().length > 0 ? r.name.trim() : null,
+    sizeBytes,
+  };
 }
 
 function normalizePlaygroundChatMessage(raw: unknown): PlaygroundChatMessage {
@@ -3129,6 +3263,10 @@ function normalizePlaygroundChatMessage(raw: unknown): PlaygroundChatMessage {
   const rawRole = r.role;
   const role: PlaygroundMessageRole =
     rawRole === 'assistant' || rawRole === 'system' ? rawRole : 'user';
+  const rawAttachments = Array.isArray(r.attachments) ? r.attachments : [];
+  const attachments = rawAttachments
+    .map(normalizePlaygroundImageAttachment)
+    .filter((item): item is PlaygroundImageAttachment => item !== null);
   return {
     id: String(r.id ?? ''),
     chatId: String(r.chatId ?? r.chat_id ?? ''),
@@ -3140,6 +3278,7 @@ function normalizePlaygroundChatMessage(raw: unknown): PlaygroundChatMessage {
         : typeof r.reasoning_content === 'string'
           ? r.reasoning_content
           : null,
+    attachments,
     modelFullId:
       typeof r.modelFullId === 'string'
         ? r.modelFullId

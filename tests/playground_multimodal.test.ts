@@ -1,0 +1,929 @@
+import assert from 'node:assert/strict';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { afterEach, describe, it } from 'node:test';
+
+import { createApp } from '../core/src/app.js';
+import { encryptSecret, generateInternalApiKey } from '../core/src/crypto.js';
+import { openDatabase } from '../core/src/db.js';
+import {
+  DEFAULT_PLAYGROUND_SYSTEM_PROMPT,
+  waitForPendingPlaygroundStreamsForTests,
+} from '../core/src/playground.js';
+import {
+  MAX_PLAYGROUND_ATTACHMENT_BYTES,
+  resetGeneratingChatsForTests,
+} from '../core/src/playground-history.js';
+import {
+  estimateMessagesPromptTokens,
+  isModalityUnsupportedError,
+  resetInFlightQuotaReservationsForTests,
+} from '../core/src/router.js';
+import { createOfflineFetch } from './helpers/test-app.js';
+
+const TINY_PNG_B64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z0s8AAAAASUVORK5CYII=';
+const TINY_PNG_DATA_URL = `data:image/png;base64,${TINY_PNG_B64}`;
+
+const TINY_JPEG_B64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]).toString(
+  'base64',
+);
+const TINY_JPEG_DATA_URL = `data:image/jpeg;base64,${TINY_JPEG_B64}`;
+
+function makeSizedDataUrl(mimeType: 'image/jpeg' | 'image/png', decodedBytes: number, fillByte = 0xab): string {
+  const buf = Buffer.alloc(decodedBytes, fillByte);
+  return `data:${mimeType};base64,${buf.toString('base64')}`;
+}
+
+function extractCookiePair(setCookieHeader: string | null): string {
+  assert.ok(setCookieHeader, 'Expected Set-Cookie header to be present');
+  return setCookieHeader.split(';')[0]!;
+}
+
+async function setupMultimodalFixture(options: {
+  fetchImpl: typeof fetch;
+  keyCount?: number;
+  nowMs?: number;
+}) {
+  const db = openDatabase(':memory:');
+  const masterKey = randomBytes(32);
+  let clockMs = options.nowMs ?? Date.UTC(2026, 11, 1, 12, 0, 0);
+  const nowSec = Math.floor(clockMs / 1000);
+
+  const app = createApp({
+    db,
+    masterKey,
+    fetchImpl: options.fetchImpl,
+    now: () => clockMs,
+  });
+
+  // Setup admin account
+  const setupRes = await app.request('/api/setup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'admin', password: 'admin-strong-password-123' }),
+  });
+  assert.equal(setupRes.status, 201);
+  const adminCookie = extractCookiePair(setupRes.headers.get('set-cookie'));
+  const setupBody = (await setupRes.json()) as { user: { id: string; username: string } };
+  const adminUserId = setupBody.user.id;
+
+  // Create internal API key for /v1/chat/completions
+  const internalKey = generateInternalApiKey();
+  db.prepare(
+    `INSERT INTO internal_api_keys (id, user_id, name, key_prefix, key_hash, created_at)
+     VALUES (?, ?, 'Multimodal Key', ?, ?, ?)`,
+  ).run(randomUUID(), adminUserId, internalKey.keyPrefix, internalKey.keyHash, nowSec);
+
+  // Seed provider, keys, and model
+  const providerId = 'mm-provider';
+  const modelId = 'vision-test-model';
+  const modelFullId = `${providerId}/${modelId}`;
+  const manifest = {
+    schemaVersion: '1.0',
+    id: providerId,
+    name: 'Multimodal Test Provider',
+    packageType: 'official-json',
+    baseUrl: 'https://mm-upstream.example.test/v1',
+    auth: { type: 'bearer', header: 'Authorization', prefix: 'Bearer ' },
+    modelsSource: 'static',
+    reviewedAt: '2026-12-01',
+    rateLimitKind: 'tokens',
+    rateLimitWindows: ['day'],
+    staticModels: [{ id: modelId, name: 'Vision Test Model' }],
+  };
+
+  db.prepare(
+    `INSERT INTO providers (id, name, package_type, models_source, schema_json, enabled, created_at)
+     VALUES (?, ?, 'official-json', 'static', ?, 1, ?)`,
+  ).run(providerId, manifest.name, JSON.stringify(manifest), nowSec);
+
+  const keyCount = options.keyCount ?? 1;
+  const keyIds: string[] = [];
+  for (let i = 0; i < keyCount; i++) {
+    const id = `mm-key-${i + 1}`;
+    const rawSecret = `mm_provider_secret_key_${i + 1}_9999`;
+    keyIds.push(id);
+    db.prepare(
+      `INSERT INTO provider_keys (id, provider_id, label, encrypted_secret, last4, status, created_at)
+       VALUES (?, ?, ?, ?, ?, 'active', ?)`,
+    ).run(id, providerId, `Key ${i + 1}`, encryptSecret(rawSecret, masterKey), rawSecret.slice(-4), nowSec);
+  }
+
+  db.prepare(
+    `INSERT INTO models (full_id, provider_id, model_id, name, modalities_json, capabilities_json, is_free, first_seen_at, active, disabled_by_admin)
+     VALUES (?, ?, ?, 'Vision Test Model', '{"input":["text","image"],"output":["text"]}', '{"tools":true,"reasoning":false,"structuredOutput":false}', 1, ?, 1, 0)`,
+  ).run(modelFullId, providerId, modelId, nowSec);
+
+  return {
+    db,
+    app,
+    masterKey,
+    adminCookie,
+    adminUserId,
+    rawApiKey: internalKey.rawKey,
+    providerId,
+    modelFullId,
+    keyIds,
+    advanceClockMs: (ms: number) => {
+      clockMs += ms;
+    },
+  };
+}
+
+afterEach(() => {
+  resetGeneratingChatsForTests();
+  resetInFlightQuotaReservationsForTests();
+});
+
+describe('Phase 1 Backend (Issue #127) — Playground Multimodal & Modality Errors', () => {
+  it('1) isModalityUnsupportedError accurately classifies positive and negative error patterns', () => {
+    // Positive cases
+    assert.equal(
+      isModalityUnsupportedError(
+        'Multimodal processing is not enabled. Start server with --enable-multimodal.',
+      ),
+      true,
+    );
+    assert.equal(
+      isModalityUnsupportedError('Received multimodal data, but model server has no vision support'),
+      true,
+    );
+    assert.equal(
+      isModalityUnsupportedError('No endpoints found that support image input'),
+      true,
+    );
+    assert.equal(
+      isModalityUnsupportedError('This model does not support image inputs.'),
+      true,
+    );
+    assert.equal(
+      isModalityUnsupportedError('This deployment only supports text prompts.'),
+      true,
+    );
+    assert.equal(
+      isModalityUnsupportedError('Bad request', 'modality_not_supported'),
+      true,
+    );
+
+    // Negative cases
+    assert.equal(
+      isModalityUnsupportedError('Rate limit exceeded. Please retry after 60 seconds.', 'rate_limit_exceeded'),
+      false,
+    );
+    assert.equal(
+      isModalityUnsupportedError('Malformed JSON in request body at position 42', 'invalid_request_error'),
+      false,
+    );
+    assert.equal(
+      isModalityUnsupportedError('Upstream gateway timeout after 30000ms', 'upstream_error'),
+      false,
+    );
+    assert.equal(isModalityUnsupportedError('', null), false);
+  });
+
+  it('2) /v1/chat/completions returns modality_not_supported on HTTP 400 and SSE inline 400 without failover or key poisoning', async () => {
+    let upstreamCalls = 0;
+    let mode: 'http400' | 'sse400' = 'http400';
+
+    const mockFetch = createOfflineFetch(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!url.startsWith('https://mm-upstream.example.test/')) return undefined;
+      upstreamCalls += 1;
+
+      if (mode === 'http400') {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: 'Multimodal processing is not enabled. Pass --enable-multimodal.',
+              type: 'invalid_request_error',
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      const enc = new TextEncoder();
+      const body = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(
+            enc.encode(
+              `data: ${JSON.stringify({
+                error: {
+                  message: 'No endpoints found that support image input',
+                  type: 'invalid_request_error',
+                  code: 400,
+                },
+              })}\n\n`,
+            ),
+          );
+          ctrl.enqueue(enc.encode('data: [DONE]\n\n'));
+          ctrl.close();
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+      });
+    });
+
+    const fix = await setupMultimodalFixture({ fetchImpl: mockFetch, keyCount: 2 });
+    try {
+      // Part A: Non-streaming HTTP 400
+      mode = 'http400';
+      upstreamCalls = 0;
+      const nonStreamRes = await fix.app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${fix.rawApiKey}`,
+        },
+        body: JSON.stringify({
+          model: fix.modelFullId,
+          stream: false,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: 'Describe this image' },
+                { type: 'image_url', image_url: { url: TINY_PNG_DATA_URL } },
+              ],
+            },
+          ],
+        }),
+      });
+
+      assert.equal(nonStreamRes.status, 400);
+      const nonStreamJson = (await nonStreamRes.json()) as {
+        error?: { message?: string; code?: string; type?: string };
+      };
+      assert.equal(nonStreamJson.error?.code, 'modality_not_supported');
+      assert.equal(upstreamCalls, 1, 'Must not failover to second key on modality 400');
+
+      const keysAfterHttp400 = fix.db
+        .prepare(`SELECT id, status FROM provider_keys WHERE provider_id = ? ORDER BY id ASC`)
+        .all(fix.providerId) as Array<{ id: string; status: string }>;
+      assert.deepEqual(
+        keysAfterHttp400.map((k) => k.status),
+        ['active', 'active'],
+        'Healthy keys must not be poisoned after modality 400',
+      );
+
+      // Part B: Streaming SSE inline 400
+      mode = 'sse400';
+      upstreamCalls = 0;
+      const streamRes = await fix.app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${fix.rawApiKey}`,
+        },
+        body: JSON.stringify({
+          model: fix.modelFullId,
+          stream: true,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: 'Describe this image' },
+                { type: 'image_url', image_url: { url: TINY_PNG_DATA_URL } },
+              ],
+            },
+          ],
+        }),
+      });
+
+      assert.equal(streamRes.status, 200);
+      const sseText = await streamRes.text();
+      const dataFrames = sseText
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.startsWith('data:') && line !== 'data: [DONE]')
+        .map((line) => JSON.parse(line.slice(5).trim()) as Record<string, unknown>);
+
+      const errFrame = dataFrames.find((f) => f.error && typeof f.error === 'object');
+      assert.ok(errFrame, 'Expected inline SSE error frame');
+      const errObj = errFrame.error as Record<string, unknown>;
+      assert.equal(errObj.code, 400);
+      assert.equal(errObj.bifrost_code, 'modality_not_supported');
+      assert.equal(upstreamCalls, 1, 'Must not failover on inline SSE modality error');
+
+      const keysAfterSse400 = fix.db
+        .prepare(`SELECT id, status FROM provider_keys WHERE provider_id = ? ORDER BY id ASC`)
+        .all(fix.providerId) as Array<{ id: string; status: string }>;
+      assert.deepEqual(
+        keysAfterSse400.map((k) => k.status),
+        ['active', 'active'],
+        'Healthy keys must remain active after inline SSE modality error',
+      );
+    } finally {
+      fix.db.close();
+    }
+  });
+
+  it('3) /api/playground/chat forwards OpenAI image_url blocks, encrypts attachments in SQLite, and decrypts via GET /api/playground/chats/:id', async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+
+    const mockFetch = createOfflineFetch(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!url.startsWith('https://mm-upstream.example.test/')) return undefined;
+
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      capturedBodies.push(parsed);
+
+      return new Response(
+        JSON.stringify({
+          id: 'chatcmpl-mm-1',
+          object: 'chat.completion',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'Veo una imagen válida.' } }],
+          usage: { prompt_tokens: 80, completion_tokens: 8, total_tokens: 88 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+
+    const fix = await setupMultimodalFixture({ fetchImpl: mockFetch });
+    try {
+      // Create a persisted Playground chat
+      const createChatRes = await fix.app.request('/api/playground/chats', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: JSON.stringify({ modelFullId: fix.modelFullId }),
+      });
+      assert.equal(createChatRes.status, 201);
+      const { chat } = (await createChatRes.json()) as { chat: { id: string } };
+
+      // Turn 1: send image via `attachments` format
+      const res1 = await fix.app.request('/api/playground/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: JSON.stringify({
+          chatId: chat.id,
+          model: fix.modelFullId,
+          stream: false,
+          messages: [
+            {
+              role: 'user',
+              content: 'Analiza esta captura PNG',
+              attachments: [
+                {
+                  type: 'image',
+                  dataUrl: TINY_PNG_DATA_URL,
+                  mimeType: 'image/png',
+                  name: 'pixel.png',
+                  sizeBytes: 68,
+                },
+              ],
+            },
+          ],
+        }),
+      });
+      assert.equal(res1.status, 200);
+
+      // Verify upstream received OpenAI content array with image_url
+      const firstUpstreamMsgs = capturedBodies[0]!.messages as Array<Record<string, unknown>>;
+      const firstUserMsg = firstUpstreamMsgs.find((m) => m.role === 'user');
+      assert.ok(firstUserMsg && Array.isArray(firstUserMsg.content));
+      assert.deepEqual(firstUserMsg.content, [
+        { type: 'text', text: 'Analiza esta captura PNG' },
+        { type: 'image_url', image_url: { url: TINY_PNG_DATA_URL } },
+      ]);
+
+      // Turn 2: send JPEG via OpenAI `content: [{ type: 'text' }, { type: 'image_url' }]` format
+      const res2 = await fix.app.request('/api/playground/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: JSON.stringify({
+          chatId: chat.id,
+          model: fix.modelFullId,
+          stream: false,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: 'Y ahora esta foto JPEG' },
+                { type: 'image_url', image_url: { url: TINY_JPEG_DATA_URL, detail: 'high' } },
+              ],
+            },
+          ],
+        }),
+      });
+      assert.equal(res2.status, 200);
+
+      const secondUpstreamMsgs = capturedBodies[1]!.messages as Array<Record<string, unknown>>;
+      const secondUserMsg = secondUpstreamMsgs.find((m) => m.role === 'user');
+      assert.ok(secondUserMsg && Array.isArray(secondUserMsg.content));
+      assert.deepEqual(secondUserMsg.content, [
+        { type: 'text', text: 'Y ahora esta foto JPEG' },
+        { type: 'image_url', image_url: { url: TINY_JPEG_DATA_URL, detail: 'high' } },
+      ]);
+
+      // Inspect SQLite directly: encrypted_attachments must NOT contain plaintext Base64
+      const rawUserRows = fix.db
+        .prepare(
+          `SELECT encrypted_attachments FROM playground_messages
+           WHERE chat_id = ? AND role = 'user'
+           ORDER BY rowid ASC`,
+        )
+        .all(chat.id) as Array<{ encrypted_attachments: Uint8Array | Buffer | null }>;
+      assert.equal(rawUserRows.length, 2);
+
+      for (const row of rawUserRows) {
+        assert.ok(row.encrypted_attachments, 'Expected encrypted_attachments BLOB to be persisted');
+        const blobBuf = Buffer.from(row.encrypted_attachments);
+        assert.equal(
+          blobBuf.includes(Buffer.from(TINY_PNG_B64, 'utf8')),
+          false,
+          'Plaintext PNG Base64 must never appear in SQLite BLOB',
+        );
+        assert.equal(
+          blobBuf.includes(Buffer.from(TINY_JPEG_B64, 'utf8')),
+          false,
+          'Plaintext JPEG Base64 must never appear in SQLite BLOB',
+        );
+        assert.equal(
+          blobBuf.includes(Buffer.from('data:image/', 'utf8')),
+          false,
+          'Plaintext data URI prefix must never appear in SQLite BLOB',
+        );
+      }
+
+      // GET /api/playground/chats/:id decrypts attachments cleanly
+      const detailRes = await fix.app.request(`/api/playground/chats/${chat.id}`, {
+        headers: { Cookie: fix.adminCookie },
+      });
+      assert.equal(detailRes.status, 200);
+      const detail = (await detailRes.json()) as {
+        messages: Array<{
+          role: string;
+          content: string;
+          attachments: Array<{
+            type: string;
+            dataUrl: string;
+            mimeType: string;
+            name?: string | null;
+            sizeBytes: number;
+          }>;
+        }>;
+      };
+      const userMsgs = detail.messages.filter((m) => m.role === 'user');
+      assert.equal(userMsgs.length, 2);
+      assert.equal(userMsgs[0]!.attachments.length, 1);
+      assert.equal(userMsgs[0]!.attachments[0]!.dataUrl, TINY_PNG_DATA_URL);
+      assert.equal(userMsgs[0]!.attachments[0]!.mimeType, 'image/png');
+      assert.equal(userMsgs[0]!.attachments[0]!.name, 'pixel.png');
+      assert.equal(userMsgs[1]!.attachments.length, 1);
+      assert.equal(userMsgs[1]!.attachments[0]!.dataUrl, TINY_JPEG_DATA_URL);
+      assert.equal(userMsgs[1]!.attachments[0]!.mimeType, 'image/jpeg');
+    } finally {
+      fix.db.close();
+    }
+  });
+
+  it('4) allows >2 MiB (<16 MiB) multimodal payloads on /api/playground/chat while keeping 2 MiB limit on other /api/* routes', async () => {
+    const mockFetch = createOfflineFetch(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!url.startsWith('https://mm-upstream.example.test/')) return undefined;
+      return new Response(
+        JSON.stringify({
+          choices: [{ index: 0, message: { role: 'assistant', content: 'Recibidas 3 imágenes.' } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+
+    const fix = await setupMultimodalFixture({ fetchImpl: mockFetch });
+    try {
+      // 3 images x 680 KiB decoded = ~1.99 MiB decoded (<= 2 MiB decoded total),
+      // Base64 JSON body = ~2.66 MiB (> 2 MiB general API limit, < 16 MiB v1/playground limit)
+      const img1 = makeSizedDataUrl('image/jpeg', 680 * 1024, 0x11);
+      const img2 = makeSizedDataUrl('image/jpeg', 680 * 1024, 0x22);
+      const img3 = makeSizedDataUrl('image/jpeg', 680 * 1024, 0x33);
+
+      const largePlaygroundBody = JSON.stringify({
+        model: fix.modelFullId,
+        stream: false,
+        messages: [
+          {
+            role: 'user',
+            content: 'Compara estas tres imágenes grandes',
+            attachments: [
+              { type: 'image', dataUrl: img1, mimeType: 'image/jpeg', sizeBytes: 680 * 1024 },
+              { type: 'image', dataUrl: img2, mimeType: 'image/jpeg', sizeBytes: 680 * 1024 },
+              { type: 'image', dataUrl: img3, mimeType: 'image/jpeg', sizeBytes: 680 * 1024 },
+            ],
+          },
+        ],
+      });
+      assert.ok(
+        Buffer.byteLength(largePlaygroundBody, 'utf8') > 2 * 1024 * 1024,
+        'Test payload must exceed 2 MiB',
+      );
+
+      const pgRes = await fix.app.request('/api/playground/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: largePlaygroundBody,
+      });
+      assert.equal(pgRes.status, 200);
+
+      // Other /api/* endpoints (e.g. POST /api/keys) must still enforce the 2 MiB body limit
+      const oversizedOtherApiBody = JSON.stringify({
+        name: 'x'.repeat(2 * 1024 * 1024 + 65_536),
+      });
+      const otherRes = await fix.app.request('/api/keys', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: oversizedOtherApiBody,
+      });
+      assert.equal(otherRes.status, 413);
+    } finally {
+      fix.db.close();
+    }
+  });
+
+  it('5) injects DEFAULT_PLAYGROUND_SYSTEM_PROMPT without overwriting saved settings, and respects custom systemPrompt & useDefaultSystemPrompt: false', async () => {
+    const capturedMessages: Array<Array<Record<string, unknown>>> = [];
+
+    const mockFetch = createOfflineFetch(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!url.startsWith('https://mm-upstream.example.test/')) return undefined;
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        messages: Array<Record<string, unknown>>;
+      };
+      capturedMessages.push(body.messages);
+      return new Response(
+        JSON.stringify({
+          choices: [{ index: 0, message: { role: 'assistant', content: 'OK' } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+
+    const fix = await setupMultimodalFixture({ fetchImpl: mockFetch });
+    try {
+      const createChatRes = await fix.app.request('/api/playground/chats', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: JSON.stringify({ modelFullId: fix.modelFullId }),
+      });
+      const { chat } = (await createChatRes.json()) as { chat: { id: string } };
+
+      // Case A: no systemPrompt, no system message -> injects DEFAULT_PLAYGROUND_SYSTEM_PROMPT, settings.systemPrompt stays null
+      const resA = await fix.app.request('/api/playground/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: JSON.stringify({
+          chatId: chat.id,
+          model: fix.modelFullId,
+          stream: false,
+          messages: [{ role: 'user', content: 'Hola' }],
+        }),
+      });
+      assert.equal(resA.status, 200);
+      assert.equal(capturedMessages[0]![0]!.role, 'system');
+      assert.equal(capturedMessages[0]![0]!.content, DEFAULT_PLAYGROUND_SYSTEM_PROMPT);
+
+      const detailAfterA = (await (
+        await fix.app.request(`/api/playground/chats/${chat.id}`, {
+          headers: { Cookie: fix.adminCookie },
+        })
+      ).json()) as { settings: { systemPrompt?: string | null } | null };
+      assert.equal(
+        detailAfterA.settings?.systemPrompt ?? null,
+        null,
+        'Default system prompt must not overwrite saved settings.systemPrompt',
+      );
+
+      // Case B: custom systemPrompt -> uses custom prompt and persists it
+      const customPrompt = 'Eres un asistente técnico conciso.';
+      const resB = await fix.app.request('/api/playground/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: JSON.stringify({
+          chatId: chat.id,
+          model: fix.modelFullId,
+          stream: false,
+          systemPrompt: customPrompt,
+          messages: [{ role: 'user', content: 'Explica TLS' }],
+        }),
+      });
+      assert.equal(resB.status, 200);
+      assert.equal(capturedMessages[1]![0]!.role, 'system');
+      assert.equal(capturedMessages[1]![0]!.content, customPrompt);
+
+      const detailAfterB = (await (
+        await fix.app.request(`/api/playground/chats/${chat.id}`, {
+          headers: { Cookie: fix.adminCookie },
+        })
+      ).json()) as { settings: { systemPrompt?: string | null } | null };
+      assert.equal(detailAfterB.settings?.systemPrompt, customPrompt);
+
+      // Case C: useDefaultSystemPrompt: false -> does not inject system message
+      const resC = await fix.app.request('/api/playground/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: JSON.stringify({
+          model: fix.modelFullId,
+          stream: false,
+          useDefaultSystemPrompt: false,
+          messages: [{ role: 'user', content: 'Sin system prompt' }],
+        }),
+      });
+      assert.equal(resC.status, 200);
+      assert.equal(capturedMessages[2]!.length, 1);
+      assert.equal(capturedMessages[2]![0]!.role, 'user');
+    } finally {
+      fix.db.close();
+    }
+  });
+
+  it('6) estimates prompt_tokens sensibly for Base64 images without exploding on data URL length', async () => {
+    const bigJpegDataUrl = makeSizedDataUrl('image/jpeg', 500 * 1024, 0x77);
+    assert.ok(bigJpegDataUrl.length > 650_000, 'Expected large Base64 string (>650k chars)');
+
+    // Direct unit check on estimateMessagesPromptTokens
+    const directEstimate = estimateMessagesPromptTokens([
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '¿Qué hay en la foto?' },
+          { type: 'image_url', image_url: { url: bigJpegDataUrl } },
+        ],
+      },
+    ]);
+    assert.ok(directEstimate > 50 && directEstimate < 200, `Unexpected token estimate: ${directEstimate}`);
+
+    // End-to-end check through /api/playground/chat when upstream omits usage
+    const mockFetch = createOfflineFetch(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!url.startsWith('https://mm-upstream.example.test/')) return undefined;
+      return new Response(
+        JSON.stringify({
+          choices: [{ index: 0, message: { role: 'assistant', content: 'Imagen recibida.' } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+
+    const fix = await setupMultimodalFixture({ fetchImpl: mockFetch });
+    try {
+      const res = await fix.app.request('/api/playground/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: JSON.stringify({
+          model: fix.modelFullId,
+          stream: false,
+          messages: [
+            {
+              role: 'user',
+              content: '¿Qué hay en la foto?',
+              attachments: [
+                {
+                  type: 'image',
+                  dataUrl: bigJpegDataUrl,
+                  mimeType: 'image/jpeg',
+                  sizeBytes: 500 * 1024,
+                },
+              ],
+            },
+          ],
+        }),
+      });
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { usage: { promptTokens: number } };
+      assert.ok(
+        body.usage.promptTokens > 0 && body.usage.promptTokens < 500,
+        `Expected reasonable promptTokens (<500), got ${body.usage.promptTokens}`,
+      );
+    } finally {
+      fix.db.close();
+    }
+  });
+
+  it('7) rejects SVG, external/loopback URLs, >4 images, and >768 KiB images with HTTP 400', async () => {
+    let upstreamCalled = false;
+    const mockFetch = createOfflineFetch(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!url.startsWith('https://mm-upstream.example.test/')) return undefined;
+      upstreamCalled = true;
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+
+    const fix = await setupMultimodalFixture({ fetchImpl: mockFetch });
+    try {
+      // A: SVG data URL
+      const svgRes = await fix.app.request('/api/playground/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: JSON.stringify({
+          model: fix.modelFullId,
+          stream: false,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: 'svg' },
+                { type: 'image_url', image_url: { url: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' } },
+              ],
+            },
+          ],
+        }),
+      });
+      assert.equal(svgRes.status, 400);
+
+      // B: Loopback/external HTTP URL
+      const urlRes = await fix.app.request('/api/playground/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: JSON.stringify({
+          model: fix.modelFullId,
+          stream: false,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: 'ssrf' },
+                { type: 'image_url', image_url: { url: 'http://127.0.0.1/x.png' } },
+              ],
+            },
+          ],
+        }),
+      });
+      assert.equal(urlRes.status, 400);
+
+      // C: >4 images per message (5 distinct images)
+      const fiveImages = [0x01, 0x02, 0x03, 0x04, 0x05].map((b) => ({
+        type: 'image',
+        dataUrl: makeSizedDataUrl('image/png', 64, b),
+        mimeType: 'image/png',
+        sizeBytes: 64,
+      }));
+      const tooManyRes = await fix.app.request('/api/playground/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: JSON.stringify({
+          model: fix.modelFullId,
+          stream: false,
+          messages: [{ role: 'user', content: '5 fotos', attachments: fiveImages }],
+        }),
+      });
+      assert.equal(tooManyRes.status, 400);
+
+      // D: Single image > 768 KiB decoded
+      const oversizedImageUrl = makeSizedDataUrl(
+        'image/jpeg',
+        MAX_PLAYGROUND_ATTACHMENT_BYTES + 1024,
+        0x55,
+      );
+      const tooBigRes = await fix.app.request('/api/playground/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: JSON.stringify({
+          model: fix.modelFullId,
+          stream: false,
+          messages: [
+            {
+              role: 'user',
+              content: 'imagen enorme',
+              attachments: [
+                {
+                  type: 'image',
+                  dataUrl: oversizedImageUrl,
+                  mimeType: 'image/jpeg',
+                  sizeBytes: MAX_PLAYGROUND_ATTACHMENT_BYTES + 1024,
+                },
+              ],
+            },
+          ],
+        }),
+      });
+      assert.equal(tooBigRes.status, 400);
+
+      assert.equal(upstreamCalled, false, 'Upstream must never be called for invalid multimodal payloads');
+    } finally {
+      fix.db.close();
+    }
+  });
+
+  it('8) persists metrics.errorCode === "modality_not_supported" on both HTTP 400 and inline SSE 400 errors', async () => {
+    let mode: 'http400' | 'sse400' = 'http400';
+
+    const mockFetch = createOfflineFetch(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!url.startsWith('https://mm-upstream.example.test/')) return undefined;
+
+      if (mode === 'http400') {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: 'Multimodal processing is not enabled. Use --enable-multimodal.',
+              type: 'invalid_request_error',
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      const enc = new TextEncoder();
+      const body = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(
+            enc.encode(
+              `data: ${JSON.stringify({
+                error: {
+                  message: 'No endpoints found that support image input',
+                  type: 'invalid_request_error',
+                  code: 400,
+                },
+              })}\n\n`,
+            ),
+          );
+          ctrl.enqueue(enc.encode('data: [DONE]\n\n'));
+          ctrl.close();
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+      });
+    });
+
+    const fix = await setupMultimodalFixture({ fetchImpl: mockFetch });
+    try {
+      const createChatRes = await fix.app.request('/api/playground/chats', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: JSON.stringify({ modelFullId: fix.modelFullId }),
+      });
+      const { chat } = (await createChatRes.json()) as { chat: { id: string } };
+
+      // Part A: HTTP 400 non-streaming error
+      mode = 'http400';
+      const httpErrRes = await fix.app.request('/api/playground/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: JSON.stringify({
+          chatId: chat.id,
+          model: fix.modelFullId,
+          stream: false,
+          messages: [
+            {
+              role: 'user',
+              content: 'Prueba error HTTP 400',
+              attachments: [
+                { type: 'image', dataUrl: TINY_PNG_DATA_URL, mimeType: 'image/png', sizeBytes: 68 },
+              ],
+            },
+          ],
+        }),
+      });
+      assert.equal(httpErrRes.status, 400);
+      const httpErrBody = (await httpErrRes.json()) as { code?: string };
+      assert.equal(httpErrBody.code, 'modality_not_supported');
+
+      // Part B: Inline SSE 400 error
+      mode = 'sse400';
+      const sseErrRes = await fix.app.request('/api/playground/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: JSON.stringify({
+          chatId: chat.id,
+          model: fix.modelFullId,
+          stream: true,
+          messages: [
+            {
+              role: 'user',
+              content: 'Prueba error SSE 400',
+              attachments: [
+                { type: 'image', dataUrl: TINY_PNG_DATA_URL, mimeType: 'image/png', sizeBytes: 68 },
+              ],
+            },
+          ],
+        }),
+      });
+      assert.equal(sseErrRes.status, 200);
+      const sseBodyText = await sseErrRes.text();
+      assert.ok(sseBodyText.includes('"bifrost_code":"modality_not_supported"'));
+      await waitForPendingPlaygroundStreamsForTests();
+
+      // Verify both assistant error messages persisted errorCode === 'modality_not_supported'
+      const detailRes = await fix.app.request(`/api/playground/chats/${chat.id}`, {
+        headers: { Cookie: fix.adminCookie },
+      });
+      assert.equal(detailRes.status, 200);
+      const detail = (await detailRes.json()) as {
+        messages: Array<{
+          role: string;
+          metrics: { error?: string | null; errorCode?: string | null } | null;
+        }>;
+      };
+
+      const assistantMsgs = detail.messages.filter((m) => m.role === 'assistant');
+      assert.equal(assistantMsgs.length, 2);
+      assert.equal(assistantMsgs[0]!.metrics?.errorCode, 'modality_not_supported');
+      assert.equal(assistantMsgs[1]!.metrics?.errorCode, 'modality_not_supported');
+    } finally {
+      fix.db.close();
+    }
+  });
+});

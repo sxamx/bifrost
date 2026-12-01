@@ -791,11 +791,42 @@ function safeRecordUsageLog(db: DatabaseSync, entry: UsageLogEntryInput): void {
   }
 }
 
+const MODALITY_UNSUPPORTED_CODE_RE =
+  /^(?:modality_not_supported|unsupported_modality|image_not_supported|vision_not_supported|multimodal_not_supported|unsupported_media_type)$/i;
+
+const MODALITY_UNSUPPORTED_MESSAGE_PATTERNS: readonly RegExp[] = [
+  /multimodal processing is not enabled/i,
+  /--enable-multimodal/i,
+  /received multimodal data/i,
+  /no endpoints found that support (?:image|vision|audio|video|file|multimodal)/i,
+  /(?:model|endpoint|deployment|provider)[^.\n]{0,80}(?:does not|doesn't|cannot|can't)\s+support\s+(?:image|images|vision|multimodal|video|audio|file|files|pdf|document|attachments)/i,
+  /does not support\s+(?:image|images|image_url|vision|multimodal|video|video_url|audio|input_audio|file|files|pdf|attachments)/i,
+  /(?:image|images|image_url|video|video_url|audio|input_audio|multimodal|vision|file|pdf)\s+(?:input|inputs|data|content|url|part|parts|processing|modality)?\s*(?:is|are)?\s*(?:not supported|unsupported|not enabled|not allowed|disabled)/i,
+  /unsupported\s+(?:image|media|modality|multimodal|file|content\s+type[^.\n]{0,40}(?:image|video|audio|file))/i,
+  /(?:invalid|unknown|unrecognized)\s+(?:content\s+)?type[^.\n]{0,40}(?:image_url|video_url|input_audio|image|video|audio)/i,
+  /(?:model|endpoint)\s+is\s+(?:not\s+(?:multimodal|vision)|text[- ]only)/i,
+  /only supports text/i,
+  /cannot\s+(?:process|handle|accept)\s+(?:image|images|video|audio|multimodal|files|attachments)/i,
+];
+
+export function isModalityUnsupportedError(
+  message: string,
+  rawCode?: string | number | null,
+): boolean {
+  if (typeof rawCode === 'string' && MODALITY_UNSUPPORTED_CODE_RE.test(rawCode.trim())) {
+    return true;
+  }
+  const text = typeof message === 'string' ? message.trim() : '';
+  if (!text) return false;
+  return MODALITY_UNSUPPORTED_MESSAGE_PATTERNS.some((re) => re.test(text));
+}
+
 interface SseClientErrorInfo {
   status: number | null;
   type: string;
   code: string | number | null;
   message: string;
+  modalityUnsupported: boolean;
 }
 
 const NON_RETRYABLE_SSE_CLIENT_STATUSES = new Set<number>([400, 404, 413, 415, 422]);
@@ -878,11 +909,14 @@ function classifyNonRetryableSseClientError(
         ? redactWithRawSecret(errObj.code.trim(), rawSecret).slice(0, 64)
         : numericStatus;
 
+  const modalityUnsupported = isModalityUnsupportedError(safeMessage, safeCode);
+
   return {
     status: numericStatus,
     type: safeType,
     code: safeCode,
     message: safeMessage,
+    modalityUnsupported,
   };
 }
 
@@ -1178,6 +1212,14 @@ export function estimateMessagesPromptTokens(messages: Array<Record<string, unkn
           const p = part as Record<string, unknown>;
           if (typeof p.text === 'string') {
             chars += p.text.length;
+          } else if (
+            p.type === 'image_url' ||
+            p.type === 'video_url' ||
+            p.type === 'input_audio' ||
+            p.type === 'file'
+          ) {
+            // Sensible fixed token estimate (~64 tokens) for media parts instead of raw Base64 length
+            chars += 256;
           }
         }
       }
@@ -1997,10 +2039,13 @@ export async function executeChatCompletions(options: {
               errorType: classifyFailureErrorType('upstream', contractFlags),
               createdAt: endSec,
             });
+            const isModalityErr =
+              NON_RETRYABLE_SSE_CLIENT_STATUSES.has(res.status) &&
+              isModalityUnsupportedError(safeErr);
             return openAiErrorJson(
               safeErr,
               'invalid_request_error',
-              'upstream_error',
+              isModalityErr ? 'modality_not_supported' : 'upstream_error',
               res.status,
             );
           }
@@ -2458,10 +2503,13 @@ export async function executeChatCompletions(options: {
           errorType: classifyFailureErrorType('upstream', contractFlags),
           createdAt: failSec,
         });
+        const isModalityErr =
+          NON_RETRYABLE_SSE_CLIENT_STATUSES.has(nrf.status) &&
+          isModalityUnsupportedError(nrf.message);
         return openAiErrorJson(
           nrf.message,
           'invalid_request_error',
-          'upstream_error',
+          isModalityErr ? 'modality_not_supported' : 'upstream_error',
           nrf.status,
         );
       }
@@ -3042,7 +3090,14 @@ export async function executeChatCompletions(options: {
                   error: {
                     message: clientErr.message,
                     type: clientErr.type,
-                    code: clientErr.code ?? 'invalid_request_error',
+                    code:
+                      clientErr.code ??
+                      (clientErr.modalityUnsupported
+                        ? 'modality_not_supported'
+                        : 'invalid_request_error'),
+                    ...(clientErr.modalityUnsupported
+                      ? { bifrost_code: 'modality_not_supported' }
+                      : {}),
                   },
                 };
                 safeEnqueue(encoder.encode(`data: ${JSON.stringify(errFrame)}\n\n`));

@@ -166,11 +166,26 @@ export interface ModelBenchmarksData {
 
 export type ReasoningEffort = 'none' | 'low' | 'medium' | 'high';
 
+export type PlaygroundImageMimeType = 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif';
+
+export interface PlaygroundImageAttachment {
+  type: 'image';
+  dataUrl: string;
+  mimeType: PlaygroundImageMimeType;
+  name?: string | null;
+  sizeBytes: number;
+}
+
+export type PlaygroundMessageContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string; detail?: 'auto' | 'low' | 'high' } };
+
 export interface PlaygroundChatTurn {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   reasoningContent?: string;
+  attachments?: PlaygroundImageAttachment[];
   model?: string;
   ttftMs?: number | null;
   tokensPerSec?: number | null;
@@ -185,11 +200,16 @@ export interface PlaygroundChatTurn {
 
 export interface PlaygroundChatRequest {
   model: string;
-  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+  messages: Array<{
+    role: 'system' | 'user' | 'assistant';
+    content: string | PlaygroundMessageContentPart[];
+    attachments?: PlaygroundImageAttachment[];
+  }>;
   temperature?: number;
   maxTokens?: number;
   reasoningEffort?: ReasoningEffort;
   systemPrompt?: string;
+  useDefaultSystemPrompt?: boolean;
   chatId?: string;
   stream?: boolean;
 }
@@ -226,6 +246,7 @@ export interface PlaygroundMessageMetrics {
   completionTokens?: number | null;
   reasoningTokens?: number | null;
   error?: string | null;
+  errorCode?: string | null;
 }
 
 export interface PlaygroundChatSummary {
@@ -245,6 +266,7 @@ export interface PlaygroundChatMessage {
   role: PlaygroundMessageRole;
   content: string;
   reasoningContent: string | null;
+  attachments?: PlaygroundImageAttachment[];
   modelFullId: string | null;
   metrics: PlaygroundMessageMetrics | null;
   createdAt: number;
@@ -261,6 +283,7 @@ export interface AppendPlaygroundMessageInput {
   role: PlaygroundMessageRole;
   content: string;
   reasoningContent?: string | null;
+  attachments?: PlaygroundImageAttachment[];
   modelFullId?: string | null;
   metrics?: PlaygroundMessageMetrics | null;
 }

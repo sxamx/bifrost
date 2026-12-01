@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, api } from '../api';
+import { ApiError, DEFAULT_PLAYGROUND_SYSTEM_PROMPT, api } from '../api';
 
 function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -973,6 +973,203 @@ describe('panel/src/api.ts', () => {
         providerId: 'groq',
         confirmSensitiveChange: true,
       });
+    });
+  });
+
+  describe('Playground multimodal attachments & modality_not_supported error handling', () => {
+    it('exports DEFAULT_PLAYGROUND_SYSTEM_PROMPT and forwards useDefaultSystemPrompt when provided', async () => {
+      expect(DEFAULT_PLAYGROUND_SYSTEM_PROMPT.length).toBeGreaterThan(40);
+      expect(DEFAULT_PLAYGROUND_SYSTEM_PROMPT.toLowerCase()).toContain('imagen');
+
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({
+          content: 'Respuesta ok',
+          model: 'groq/llama-3.3-70b',
+          ttftMs: 42,
+          tokensPerSec: 60,
+          usage: {
+            promptTokens: 10,
+            completionTokens: 5,
+            reasoningTokens: 0,
+            totalTokens: 15,
+          },
+        })
+      );
+
+      await api.sendPlaygroundChat({
+        model: 'groq/llama-3.3-70b',
+        messages: [{ role: 'user', content: 'hola' }],
+        useDefaultSystemPrompt: false,
+        stream: false,
+      });
+
+      const sentBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as Record<
+        string,
+        unknown
+      >;
+      expect(sentBody.useDefaultSystemPrompt).toBe(false);
+    });
+
+    it('normalizes attachments and metrics.errorCode in api.getPlaygroundChat', async () => {
+      const pngDataUrl =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z0s8AAAAASUVORK5CYII=';
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({
+          chat: {
+            id: 'chat-mm-1',
+            title: 'Prueba imagen',
+            modelFullId: 'nvidia-nim/meta/llama-3.1-8b-instruct',
+            messageCount: 2,
+            createdAt: 1763500000,
+            updatedAt: 1763500010,
+          },
+          messages: [
+            {
+              id: 'msg-user-1',
+              chatId: 'chat-mm-1',
+              role: 'user',
+              content: '¿Qué aparece en la captura?',
+              reasoningContent: null,
+              attachments: [
+                {
+                  type: 'image',
+                  dataUrl: pngDataUrl,
+                  mimeType: 'image/png',
+                  name: 'captura.png',
+                  sizeBytes: 68,
+                },
+                {
+                  type: 'image',
+                  dataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+                  mimeType: 'image/svg+xml',
+                  name: 'bad.svg',
+                  sizeBytes: 11,
+                },
+              ],
+              modelFullId: 'nvidia-nim/meta/llama-3.1-8b-instruct',
+              metrics: null,
+              createdAt: 1763500001,
+            },
+            {
+              id: 'msg-assistant-1',
+              chatId: 'chat-mm-1',
+              role: 'assistant',
+              content: 'Multimodal processing is not enabled for this deployment.',
+              reasoningContent: null,
+              attachments: [],
+              modelFullId: 'nvidia-nim/meta/llama-3.1-8b-instruct',
+              metrics: {
+                error: 'Multimodal processing is not enabled for this deployment.',
+                errorCode: 'modality_not_supported',
+              },
+              createdAt: 1763500002,
+            },
+          ],
+        })
+      );
+
+      const detail = await api.getPlaygroundChat('chat-mm-1');
+      expect(detail.messages).toHaveLength(2);
+      expect(detail.messages[0]?.attachments).toEqual([
+        {
+          type: 'image',
+          dataUrl: pngDataUrl,
+          mimeType: 'image/png',
+          name: 'captura.png',
+          sizeBytes: 68,
+        },
+      ]);
+      expect(detail.messages[1]?.attachments).toEqual([]);
+      expect(detail.messages[1]?.metrics).toEqual({
+        error: 'Multimodal processing is not enabled for this deployment.',
+        errorCode: 'modality_not_supported',
+      });
+    });
+
+    it('throws ApiError with modality_not_supported on inline SSE error frame', async () => {
+      const sseChunks = [
+        'data: {"error":{"message":"Multimodal processing is not enabled. Pass --enable-multimodal.","type":"invalid_request_error","code":400,"bifrost_code":"modality_not_supported"}}\n\n',
+        'data: {"object":"bifrost.playground.metrics","ttftMs":35,"tokensPerSec":0,"usage":{"prompt_tokens":12,"completion_tokens":0}}\n\n',
+        'data: [DONE]\n\n',
+      ];
+      fetchMock.mockResolvedValueOnce(sseResponse(sseChunks));
+
+      let caught: unknown;
+      try {
+        await api.sendPlaygroundChat({
+          model: 'nvidia-nim/meta/llama-3.1-8b-instruct',
+          messages: [{ role: 'user', content: 'Describe esta foto' }],
+          stream: true,
+        });
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(ApiError);
+      const apiErr = caught as ApiError;
+      expect(apiErr.status).toBe(400);
+      expect(apiErr.message).toContain('--enable-multimodal');
+      expect(apiErr.data.code).toBe('modality_not_supported');
+      expect(apiErr.data.type).toBe('invalid_request_error');
+    });
+
+    it('throws ApiError with modality_not_supported on HTTP 400 JSON error (flat and nested)', async () => {
+      fetchMock
+        .mockResolvedValueOnce(
+          jsonResponse(
+            {
+              error: 'No endpoints found that support image input',
+              message: 'No endpoints found that support image input',
+              type: 'invalid_request_error',
+              code: 'modality_not_supported',
+            },
+            400
+          )
+        )
+        .mockResolvedValueOnce(
+          jsonResponse(
+            {
+              error: {
+                message: 'Model does not support image inputs.',
+                type: 'invalid_request_error',
+                code: 400,
+                bifrost_code: 'modality_not_supported',
+              },
+            },
+            400
+          )
+        );
+
+      let caughtFlat: unknown;
+      try {
+        await api.sendPlaygroundChat({
+          model: 'openrouter/deepseek/deepseek-chat:free',
+          messages: [{ role: 'user', content: 'Mira esta imagen' }],
+          stream: false,
+        });
+      } catch (err) {
+        caughtFlat = err;
+      }
+
+      expect(caughtFlat).toBeInstanceOf(ApiError);
+      expect((caughtFlat as ApiError).status).toBe(400);
+      expect((caughtFlat as ApiError).data.code).toBe('modality_not_supported');
+
+      let caughtNested: unknown;
+      try {
+        await api.sendPlaygroundChat({
+          model: 'groq/llama-3.3-70b',
+          messages: [{ role: 'user', content: 'Mira esta imagen' }],
+          stream: false,
+        });
+      } catch (err) {
+        caughtNested = err;
+      }
+
+      expect(caughtNested).toBeInstanceOf(ApiError);
+      expect((caughtNested as ApiError).status).toBe(400);
+      expect((caughtNested as ApiError).data.code).toBe('modality_not_supported');
+      expect((caughtNested as ApiError).data.type).toBe('invalid_request_error');
     });
   });
 });

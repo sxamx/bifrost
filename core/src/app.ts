@@ -761,6 +761,12 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
     if (c.req.path === '/api/backup/import') {
       return backupImportBodyLimit(c, next);
     }
+    if (
+      c.req.path === '/api/playground/chat' ||
+      /^\/api\/playground\/chats\/[^/]+\/messages$/.test(c.req.path)
+    ) {
+      return v1ApiBodyLimit(c, next);
+    }
     return generalApiBodyLimit(c, next);
   });
 
