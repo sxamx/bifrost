@@ -4100,8 +4100,8 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
     try {
       const updateOptions =
         options.nodeUpdateTimeoutMs !== undefined
-          ? { ...options.upstreamTls, timeoutMs: options.nodeUpdateTimeoutMs }
-          : options.upstreamTls;
+          ? { timeoutMs: options.nodeUpdateTimeoutMs }
+          : undefined;
       const result = await triggerNodeUpdate(db, masterKey, nodeId, updateOptions);
       writeSystemLog(
         db,

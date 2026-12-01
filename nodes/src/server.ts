@@ -255,9 +255,16 @@ function sanitizeNodeCommandErrorText(raw: string): string {
     .replace(/sk-bf-[A-Za-z0-9_-]{6,}/g, 'sk-bf-[REDACTED]')
     .replace(/bfnode_[A-Za-z0-9_-]{6,}/g, 'bfnode_[REDACTED]')
     .replace(/bfn_[A-Za-z0-9_-]{6,}/g, 'bfn_[REDACTED]')
+    .replace(/ghp_[A-Za-z0-9]{10,}/g, 'ghp_[REDACTED]')
+    .replace(/github_pat_[A-Za-z0-9_]{10,}/g, 'github_pat_[REDACTED]')
+    .replace(/npm_[A-Za-z0-9]{10,}/g, 'npm_[REDACTED]')
     .replace(/sk-[A-Za-z0-9_-]{10,}/g, 'sk-[REDACTED]')
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [REDACTED]')
     .replace(/(https?:\/\/)[^@\s/]+@/gi, '$1[REDACTED]@')
+    .replace(
+      /([?&](?:token|access_token|api_key|key|secret|password|auth)=)[^&\s]+/gi,
+      '$1[REDACTED]',
+    )
     .replace(/\r\n/g, '\n')
     .replace(/\s+/g, ' ')
     .trim();

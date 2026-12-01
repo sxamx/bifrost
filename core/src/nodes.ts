@@ -1259,10 +1259,10 @@ export function classifyNodeUpdateError(
       ? params.remoteStage.trim()
       : null;
 
-  if (
-    codeHint === 'legacy_shallow_git_history' ||
-    /unrelated histories|git\s+pull\s+--ff-only/i.test(rawCombined)
-  ) {
+  const isLegacyShallowHistory =
+    codeHint === 'legacy_shallow_git_history' || /unrelated histories/i.test(rawCombined);
+
+  if (isLegacyShallowHistory) {
     return {
       code: 'legacy_shallow_git_history',
       httpStatus: 502,
@@ -1318,6 +1318,18 @@ export function classifyNodeUpdateError(
     };
   }
 
+  if (/git\s+pull\s+--ff-only/i.test(rawCombined)) {
+    return {
+      code: 'legacy_shallow_git_history',
+      httpStatus: 502,
+      stage: stage ?? 'git_pull',
+      message: `El nodo "${nodeName}" ejecuta una versión antigua del agente incompatible con clones superficiales (--depth 1) y requiere una única actualización manual en el servidor.`,
+      hint: 'Tras ejecutar este comando una sola vez en el servidor del nodo, todas las actualizaciones futuras volverán a funcionar con 1 clic desde el panel.',
+      recoveryCommand: LEGACY_SHALLOW_RECOVERY_COMMAND,
+      details,
+    };
+  }
+
   if (
     codeHint === 'update_in_progress' ||
     /already in progress/i.test(rawCombined) ||
@@ -1334,10 +1346,19 @@ export function classifyNodeUpdateError(
     };
   }
 
+  const hasNodeCommandStageCode =
+    codeHint === 'npm_install_failed' ||
+    codeHint === 'build_failed' ||
+    codeHint === 'git_fetch_failed' ||
+    codeHint === 'git_reset_failed';
+
   if (
     codeHint === 'update_requires_active_token' ||
     params.httpStatus === 401 ||
-    /update_requires_active_token|\bunauthorized\b/i.test(rawCombined)
+    /update_requires_active_token/i.test(rawCombined) ||
+    (!hasNodeCommandStageCode &&
+      params.httpStatus !== 500 &&
+      /\bunauthorized\b/i.test(rawCombined))
   ) {
     return {
       code: 'update_requires_active_token',
@@ -1365,9 +1386,11 @@ export function classifyNodeUpdateError(
     };
   }
 
+  const transportText = typeof params.transportError === 'string' ? params.transportError : '';
   if (
     codeHint === 'tls_fingerprint_mismatch' ||
-    /fingerprint|\bcert_[a-z0-9_]+\b|certificate/i.test(rawCombined)
+    (params.httpStatus === undefined &&
+      /fingerprint|\bcert_[a-z0-9_]+\b|certificate/i.test(transportText))
   ) {
     return {
       code: 'tls_fingerprint_mismatch',
@@ -1509,7 +1532,10 @@ export function classifyNodeUpdateError(
   };
 }
 
-function parseHealthUpdateState(data: Record<string, unknown> | undefined): {
+function parseHealthUpdateState(
+  data: Record<string, unknown> | undefined,
+  explicitSecrets?: Array<string | null | undefined>,
+): {
   updatePhase?: NodeUpdatePhase;
   updateMessage?: string | null;
 } {
@@ -1520,7 +1546,7 @@ function parseHealthUpdateState(data: Record<string, unknown> | undefined): {
     : undefined;
   const updateMessage =
     typeof data.updateMessage === 'string'
-      ? formatSafeDiagnosticDetails(data.updateMessage)
+      ? formatSafeDiagnosticDetails(data.updateMessage, explicitSecrets)
       : data.updateMessage === null
         ? null
         : undefined;
@@ -1717,7 +1743,7 @@ async function reconcilePendingNodeTokenUnlocked(params: {
       nodeCommit,
       recoveredFromPending: true,
     });
-    const healthUpdate = parseHealthUpdateState(pendingRes.data);
+    const healthUpdate = parseHealthUpdateState(pendingRes.data, [pendingRawToken]);
     return {
       outcome: 'promoted',
       prevTokenExpiresAt,
@@ -1776,7 +1802,10 @@ async function reconcilePendingNodeTokenUnlocked(params: {
           db.exec('ROLLBACK');
           throw err;
         }
-        const healthUpdate = parseHealthUpdateState(oldRes.data);
+        const healthUpdate = parseHealthUpdateState(oldRes.data, [
+          activeRawToken,
+          pendingRawToken,
+        ]);
         return {
           outcome: 'cleared_stale',
           nodeCommit,
@@ -2461,7 +2490,7 @@ export async function testNodeConnectivity(params: {
           ? res.data.commit.trim()
           : null;
       if (healthy) {
-        healthUpdateState = parseHealthUpdateState(res.data);
+        healthUpdateState = parseHealthUpdateState(res.data, [rawToken]);
       }
       if (!capturedPeerFingerprint && res.peerFingerprint && !row.tls_fingerprint && mode === 'public_ip') {
         capturedPeerFingerprint = normalizeHexFingerprint(res.peerFingerprint);

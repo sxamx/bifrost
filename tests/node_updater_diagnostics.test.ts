@@ -469,4 +469,138 @@ describe('Issue #133: Exit Node Auto-Updater Diagnostics & Resilience', () => {
       db.close();
     }
   });
+
+  it('audit regressions: avoids false positives in classifyNodeUpdateError, isolates upstreamTls.timeoutMs, and redacts raw token in health updateMessage', async () => {
+    // 1) HTTP 500 git_fetch_failed / npm_install_failed with certificate or Unauthorized stderr
+    const gitCertErr = classifyNodeUpdateError({
+      nodeName: 'vps-eu',
+      httpStatus: 500,
+      remoteCode: 'git_fetch_failed',
+      remoteStage: 'git_fetch',
+      remoteError: 'fatal: unable to access https://github.com/sxamx/bifrost.git/: SSL certificate problem',
+    });
+    assert.equal(gitCertErr.code, 'git_fetch_failed');
+
+    const npmCertErr = classifyNodeUpdateError({
+      nodeName: 'vps-eu',
+      httpStatus: 500,
+      remoteCode: 'npm_install_failed',
+      remoteStage: 'npm_ci',
+      remoteError: 'npm ERR! code CERT_HAS_EXPIRED',
+    });
+    assert.equal(npmCertErr.code, 'npm_install_failed');
+
+    const npmUnauthErr = classifyNodeUpdateError({
+      nodeName: 'vps-eu',
+      httpStatus: 500,
+      remoteCode: 'npm_install_failed',
+      remoteStage: 'npm_ci',
+      remoteError: 'npm ERR! 401 Unauthorized - GET https://registry.npmjs.org/',
+    });
+    assert.equal(npmUnauthErr.code, 'npm_install_failed');
+
+    // Transport-level TLS mismatch still classifies as tls_fingerprint_mismatch
+    const transportTlsErr = classifyNodeUpdateError({
+      nodeName: 'vps-pub',
+      transportError: 'TLS certificate SHA-256 fingerprint mismatch',
+    });
+    assert.equal(transportTlsErr.code, 'tls_fingerprint_mismatch');
+
+    // 2) Legacy git pull --ff-only errors with dubious ownership / permission denied / not a git repo
+    const legacyDubious = classifyNodeUpdateError({
+      nodeName: 'opencode',
+      httpStatus: 500,
+      remoteError: 'Node update failed: Command failed: git pull --ff-only fatal: detected dubious ownership in repository',
+    });
+    assert.equal(legacyDubious.code, 'git_dubious_ownership');
+
+    const legacyPerm = classifyNodeUpdateError({
+      nodeName: 'opencode',
+      httpStatus: 500,
+      remoteError: 'Node update failed: Command failed: git pull --ff-only error: Permission denied',
+    });
+    assert.equal(legacyPerm.code, 'permission_denied');
+
+    const legacyNoGit = classifyNodeUpdateError({
+      nodeName: 'opencode',
+      httpStatus: 500,
+      remoteError: 'Node update failed: Command failed: git pull --ff-only fatal: not a git repository',
+    });
+    assert.equal(legacyNoGit.code, 'repo_not_found');
+
+    // 3) upstreamTls.timeoutMs must NOT shrink POST /api/nodes/:id/update timeout,
+    //    and raw node token in /_bifrost/health updateMessage is redacted on /api/nodes/:id/test
+    const db = openDatabase(':memory:');
+    const masterKey = randomBytes(32);
+    let leakedTokenForHealth = '';
+
+    const mockServer = http.createServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/_bifrost/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            version: '1.0.0',
+            commit: 'abc1234',
+            updatePhase: 'error',
+            updateMessage: `Failed while using ${leakedTokenForHealth} in stderr`,
+          }),
+        );
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/_bifrost/update') {
+        // Respond after 80ms (> upstreamTls.timeoutMs of 25ms) to prove node update ignores upstreamTls.timeoutMs
+        setTimeout(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              upToDate: true,
+              restarting: false,
+              previousCommit: 'abc1234',
+              newCommit: 'abc1234',
+              message: 'Node is already on the latest version.',
+            }),
+          );
+        }, 80);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const addr = mockServer.address() as { port: number };
+
+    try {
+      const app = createApp({
+        db,
+        masterKey,
+        upstreamTls: { timeoutMs: 25 },
+      });
+      const { adminCookie, nodeId, rawToken } = await setupAdminAndNode(app, addr.port, 'Audit VPS');
+      leakedTokenForHealth = rawToken;
+
+      const updateRes = await app.request(`http://localhost/api/nodes/${nodeId}/update`, {
+        method: 'POST',
+        headers: { Cookie: adminCookie },
+      });
+      assert.equal(updateRes.status, 200, 'Node update must not inherit short upstreamTls.timeoutMs');
+
+      const testRes = await app.request(`http://localhost/api/nodes/${nodeId}/test`, {
+        method: 'POST',
+        headers: { Cookie: adminCookie },
+      });
+      assert.equal(testRes.status, 200);
+      const testJson = (await testRes.json()) as { updateMessage?: string | null };
+      assert.ok(testJson.updateMessage);
+      assert.ok(
+        !testJson.updateMessage.includes(rawToken),
+        'Raw node token must be redacted from health updateMessage',
+      );
+    } finally {
+      await closeHttpServer(mockServer);
+      db.close();
+    }
+  });
 });
