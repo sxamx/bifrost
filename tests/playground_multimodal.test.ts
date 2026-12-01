@@ -926,4 +926,152 @@ describe('Phase 1 Backend (Issue #127) — Playground Multimodal & Modality Erro
       fix.db.close();
     }
   });
+
+  it('9) enforces word boundaries & rawCode in modality classification, skips duplicate stream_options retry, deduplicates repeated image_url parts, and restricts 16 MiB limit to POST', async () => {
+    // 1) Word boundary & OpenAI punctuation regressions
+    assert.equal(isModalityUnsupportedError('User profile is disabled'), false);
+    assert.equal(isModalityUnsupportedError('Account provision is not enabled'), false);
+    assert.equal(isModalityUnsupportedError('Unsupported filename format'), false);
+    assert.equal(
+      isModalityUnsupportedError(
+        'Invalid content type. image_url is only supported by certain models.',
+      ),
+      true,
+    );
+    assert.equal(isModalityUnsupportedError('Bad request', 'modality_not_supported'), true);
+
+    let upstreamCalls = 0;
+    let lastCapturedContent: unknown = null;
+    let upstreamMode: 'code_only_400' | 'stream_modality_400' | 'echo_content' = 'code_only_400';
+
+    const mockFetch = createOfflineFetch(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!url.startsWith('https://mm-upstream.example.test/')) return undefined;
+      upstreamCalls += 1;
+
+      if (upstreamMode === 'code_only_400') {
+        return new Response(
+          JSON.stringify({
+            error: { message: 'Bad request', code: 'modality_not_supported' },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (upstreamMode === 'stream_modality_400') {
+        return new Response(
+          JSON.stringify({
+            error: { message: 'Image input is not supported', type: 'invalid_request_error' },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        messages: Array<{ role: string; content: unknown }>;
+      };
+      const userMsg = body.messages.find((m) => m.role === 'user');
+      lastCapturedContent = userMsg?.content ?? null;
+      return new Response(
+        JSON.stringify({
+          choices: [{ index: 0, message: { role: 'assistant', content: 'Dedup OK' } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+
+    const fix = await setupMultimodalFixture({ fetchImpl: mockFetch });
+    try {
+      // 2) HTTP 400 with generic message + error.code === 'modality_not_supported'
+      upstreamMode = 'code_only_400';
+      upstreamCalls = 0;
+      const codeOnlyRes = await fix.app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${fix.rawApiKey}`,
+        },
+        body: JSON.stringify({
+          model: fix.modelFullId,
+          stream: false,
+          messages: [{ role: 'user', content: 'test' }],
+        }),
+      });
+      assert.equal(codeOnlyRes.status, 400);
+      const codeOnlyBody = (await codeOnlyRes.json()) as { error: { code: string } };
+      assert.equal(codeOnlyBody.error.code, 'modality_not_supported');
+      assert.equal(upstreamCalls, 1);
+
+      // 3) Streaming HTTP 400 "Image input is not supported" must NOT retry without stream_options
+      upstreamMode = 'stream_modality_400';
+      upstreamCalls = 0;
+      const streamModRes = await fix.app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${fix.rawApiKey}`,
+        },
+        body: JSON.stringify({
+          model: fix.modelFullId,
+          stream: true,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: 'foto' },
+                { type: 'image_url', image_url: { url: TINY_PNG_DATA_URL } },
+              ],
+            },
+          ],
+        }),
+      });
+      assert.equal(streamModRes.status, 400);
+      const streamModBody = (await streamModRes.json()) as { error: { code: string } };
+      assert.equal(streamModBody.error.code, 'modality_not_supported');
+      assert.equal(
+        upstreamCalls,
+        1,
+        'Streaming modality 400 must not trigger a duplicate retry without stream_options',
+      );
+
+      // 4) Duplicate image_url parts in content[] must be deduplicated before forwarding upstream
+      upstreamMode = 'echo_content';
+      upstreamCalls = 0;
+      const repeatedParts = Array.from({ length: 6 }, () => ({
+        type: 'image_url',
+        image_url: { url: TINY_PNG_DATA_URL },
+      }));
+      const dedupRes = await fix.app.request('/api/playground/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: JSON.stringify({
+          model: fix.modelFullId,
+          stream: false,
+          messages: [
+            {
+              role: 'user',
+              content: [{ type: 'text', text: 'repetidas' }, ...repeatedParts],
+            },
+          ],
+        }),
+      });
+      assert.equal(dedupRes.status, 200);
+      assert.ok(Array.isArray(lastCapturedContent));
+      const forwardedImages = (lastCapturedContent as Array<{ type?: string }>).filter(
+        (p) => p.type === 'image_url',
+      );
+      assert.equal(forwardedImages.length, 1, 'Duplicate image_url blocks must be deduplicated');
+
+      // 5) Non-POST on /api/playground/chat stays under 2 MiB limit (returns 413 for >2 MiB body)
+      const filler = 'x'.repeat(2_300_000);
+      const putRes = await fix.app.request('/api/playground/chat', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: fix.adminCookie },
+        body: JSON.stringify({ filler }),
+      });
+      assert.equal(putRes.status, 413, 'PUT /api/playground/chat must stay limited to 2 MiB');
+    } finally {
+      fix.db.close();
+    }
+  });
 });

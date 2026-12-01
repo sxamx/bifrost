@@ -99,8 +99,12 @@ function resolveStructuredErrorCode(
   message: string,
   bifrostCode?: unknown,
 ): string | null {
-  if (typeof bifrostCode === 'string' && bifrostCode.trim().length > 0) {
-    return bifrostCode.trim().slice(0, 64);
+  const safeCodeRe = /^[a-z0-9._-]{1,64}$/i;
+  if (typeof bifrostCode === 'string') {
+    const trimmedBifrost = bifrostCode.trim();
+    if (safeCodeRe.test(trimmedBifrost)) {
+      return trimmedBifrost;
+    }
   }
   const codeStr = typeof rawCode === 'string' ? rawCode.trim() : '';
   if (
@@ -110,9 +114,9 @@ function resolveStructuredErrorCode(
     return 'modality_not_supported';
   }
   if (httpStatus === 429 || codeStr === 'rate_limit_exceeded' || codeStr === 'quota_exceeded') {
-    return codeStr || 'rate_limit_exceeded';
+    return codeStr && safeCodeRe.test(codeStr) ? codeStr : 'rate_limit_exceeded';
   }
-  if (codeStr.length > 0 && /^[a-z0-9._-]{1,64}$/i.test(codeStr)) {
+  if (codeStr.length > 0 && safeCodeRe.test(codeStr)) {
     return codeStr;
   }
   return null;
@@ -181,18 +185,21 @@ function normalizePlaygroundMessages(rawMessages: unknown[]): {
         } else if (partType === 'image_url') {
           const imgObj = asRecord(part.image_url);
           const sanitized = sanitizePlaygroundImageDataUrl(imgObj.url, imgObj.name);
+          const prevCount = messageAttachments.length;
           pushAttachment(sanitized);
-          const detail =
-            imgObj.detail === 'auto' || imgObj.detail === 'low' || imgObj.detail === 'high'
-              ? imgObj.detail
-              : undefined;
-          normalizedParts.push({
-            type: 'image_url',
-            image_url: {
-              url: sanitized.dataUrl,
-              ...(detail ? { detail } : {}),
-            },
-          });
+          if (messageAttachments.length > prevCount) {
+            const detail =
+              imgObj.detail === 'auto' || imgObj.detail === 'low' || imgObj.detail === 'high'
+                ? imgObj.detail
+                : undefined;
+            normalizedParts.push({
+              type: 'image_url',
+              image_url: {
+                url: sanitized.dataUrl,
+                ...(detail ? { detail } : {}),
+              },
+            });
+          }
         } else {
           throw new PlaygroundHistoryError(
             400,

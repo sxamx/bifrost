@@ -142,8 +142,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       string,
       unknown
     >;
+    const nestedErr =
+      errObj.error && typeof errObj.error === 'object' && !Array.isArray(errObj.error)
+        ? (errObj.error as Record<string, unknown>)
+        : null;
     const serverMsg =
       (typeof errObj.error === 'string' && errObj.error) ||
+      (nestedErr && typeof nestedErr.message === 'string' && nestedErr.message) ||
       (typeof errObj.message === 'string' && errObj.message) ||
       `Error HTTP ${response.status}`;
     throw new ApiError(serverMsg, response.status, errObj);
@@ -3231,15 +3236,21 @@ function normalizePlaygroundImageAttachment(raw: unknown): PlaygroundImageAttach
         : typeof r.url === 'string'
           ? r.url.trim()
           : '';
-  if (!rawDataUrl.startsWith('data:image/')) return null;
+  const dataUrlPrefixMatch = /^data:(image\/(?:jpeg|png|webp|gif));base64,/i.exec(rawDataUrl);
+  if (!dataUrlPrefixMatch) return null;
 
-  const rawMime =
+  const dataUrlMime = dataUrlPrefixMatch[1].toLowerCase() as PlaygroundImageMimeType;
+  if (!VALID_PLAYGROUND_IMAGE_MIME_TYPES.has(dataUrlMime)) {
+    return null;
+  }
+
+  const declaredMime =
     typeof r.mimeType === 'string'
       ? r.mimeType.trim().toLowerCase()
       : typeof r.mime_type === 'string'
         ? r.mime_type.trim().toLowerCase()
-        : /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(rawDataUrl)?.[1]?.toLowerCase() ?? '';
-  if (!VALID_PLAYGROUND_IMAGE_MIME_TYPES.has(rawMime as PlaygroundImageMimeType)) {
+        : '';
+  if (declaredMime && declaredMime !== dataUrlMime) {
     return null;
   }
 
@@ -3252,7 +3263,7 @@ function normalizePlaygroundImageAttachment(raw: unknown): PlaygroundImageAttach
   return {
     type: 'image',
     dataUrl: rawDataUrl,
-    mimeType: rawMime as PlaygroundImageMimeType,
+    mimeType: dataUrlMime,
     name: typeof r.name === 'string' && r.name.trim().length > 0 ? r.name.trim() : null,
     sizeBytes,
   };

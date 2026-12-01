@@ -1045,6 +1045,13 @@ describe('panel/src/api.ts', () => {
                   name: 'bad.svg',
                   sizeBytes: 11,
                 },
+                {
+                  type: 'image',
+                  dataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+                  mimeType: 'image/png',
+                  name: 'spoofed.png',
+                  sizeBytes: 11,
+                },
               ],
               modelFullId: 'nvidia-nim/meta/llama-3.1-8b-instruct',
               metrics: null,
@@ -1170,6 +1177,32 @@ describe('panel/src/api.ts', () => {
       expect((caughtNested as ApiError).status).toBe(400);
       expect((caughtNested as ApiError).data.code).toBe('modality_not_supported');
       expect((caughtNested as ApiError).data.type).toBe('invalid_request_error');
+    });
+
+    it('extracts nested error.message on standard API 413 responses', async () => {
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse(
+          {
+            error: {
+              message: 'Request payload too large.',
+              type: 'invalid_request_error',
+              code: 'payload_too_large',
+            },
+          },
+          413
+        )
+      );
+
+      await expect(
+        api.appendPlaygroundMessage('chat-mm-1', {
+          role: 'user',
+          content: 'payload grande',
+        })
+      ).rejects.toMatchObject({
+        name: 'ApiError',
+        status: 413,
+        message: 'Request payload too large.',
+      });
     });
   });
 });

@@ -756,16 +756,22 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
         413,
       ),
   });
+  const playgroundMessagesBodyLimit = bodyLimit({
+    maxSize: v1BodyLimitBytes,
+    onError: (c) => c.json({ error: 'Request payload too large.' }, 413),
+  });
 
   app.use('/api/*', async (c, next) => {
     if (c.req.path === '/api/backup/import') {
       return backupImportBodyLimit(c, next);
     }
-    if (
-      c.req.path === '/api/playground/chat' ||
-      /^\/api\/playground\/chats\/[^/]+\/messages$/.test(c.req.path)
-    ) {
-      return v1ApiBodyLimit(c, next);
+    if (c.req.method.toUpperCase() === 'POST') {
+      if (c.req.path === '/api/playground/chat') {
+        return v1ApiBodyLimit(c, next);
+      }
+      if (/^\/api\/playground\/chats\/[^/]+\/messages$/.test(c.req.path)) {
+        return playgroundMessagesBodyLimit(c, next);
+      }
     }
     return generalApiBodyLimit(c, next);
   });
