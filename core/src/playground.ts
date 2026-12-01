@@ -21,10 +21,18 @@ import {
   computeTokensPerSec,
   estimateMessagesPromptTokens,
   executeChatCompletions,
+  executeRoutedChatCompletions,
   isModalityUnsupportedError,
   toSafeNonNegInt,
   type DrainingRegistry,
 } from './router.js';
+import {
+  extractVirtualRouteSlug,
+  formatVirtualRouteModelId,
+  getEnabledRoutingFlowBySlug,
+  isVirtualRouteModelId,
+  type RoutingFlowRecord,
+} from './routing-flows.js';
 
 export const DEFAULT_PLAYGROUND_SYSTEM_PROMPT =
   'Responde con precisión y honestidad. Si el usuario hace referencia a una imagen, captura o archivo adjunto, pero no ves ninguna imagen en el mensaje o no dispones de capacidad visual/multimodal, indícalo claramente y explica que no puedes verla en lugar de inventar o suponer su contenido.';
@@ -66,6 +74,7 @@ export interface HandlePlaygroundChatOptions {
   acceptHeader?: string;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
+  allowLocalhost?: boolean;
   upstreamTls?: UpstreamTlsOptions;
   now?: () => number;
   isGuestModelAllowed: (userId: string, modelFullId: string) => boolean;
@@ -262,9 +271,22 @@ function normalizePlaygroundMessages(rawMessages: unknown[]): {
   return { upstreamMessages, lastUserText, lastUserAttachments };
 }
 
+function extractRouteHeaders(source: Headers): Record<string, string> {
+  const out: Record<string, string> = {};
+  const route = source.get('x-bifrost-route');
+  const resolved = source.get('x-bifrost-resolved-model');
+  const hops = source.get('x-bifrost-route-hops');
+  if (route) out['X-Bifrost-Route'] = route;
+  if (resolved) out['X-Bifrost-Resolved-Model'] = resolved;
+  if (hops) out['X-Bifrost-Route-Hops'] = hops;
+  return out;
+}
+
 async function normalizeRouterErrorResponse(res: Response): Promise<Response> {
   const retryAfter = res.headers.get('retry-after');
-  const extraHeaders: Record<string, string> = {};
+  const extraHeaders: Record<string, string> = {
+    ...extractRouteHeaders(res.headers),
+  };
   if (retryAfter) {
     extraHeaders['Retry-After'] = retryAfter;
   }
@@ -287,13 +309,20 @@ async function normalizeRouterErrorResponse(res: Response): Promise<Response> {
       typeof errObj.message === 'string' && errObj.message.length > 0
         ? errObj.message
         : `Request failed (HTTP ${res.status}).`;
+    const routeTrace = Array.isArray(errObj.route_trace)
+      ? errObj.route_trace
+      : Array.isArray(parsed.route_trace)
+        ? parsed.route_trace
+        : undefined;
     return jsonResponse(
       {
         error: msg,
         message: msg,
         type: typeof errObj.type === 'string' ? errObj.type : undefined,
         code: typeof errObj.code === 'string' ? errObj.code : undefined,
+        bifrost_code: typeof errObj.bifrost_code === 'string' ? errObj.bifrost_code : undefined,
         reset_at: typeof errObj.reset_at === 'string' ? errObj.reset_at : undefined,
+        ...(routeTrace ? { route_trace: routeTrace } : {}),
       },
       res.status,
       extraHeaders,
@@ -415,55 +444,82 @@ export async function handlePlaygroundChat(
     maxTokens = mt;
   }
 
+  const isVirtualRoute = isVirtualRouteModelId(model);
+  const routeSlug = isVirtualRoute ? extractVirtualRouteSlug(model) : null;
+  const effectiveLookupModel =
+    isVirtualRoute && routeSlug ? formatVirtualRouteModelId(routeSlug) : model;
+
   // Enforce guest model whitelist (HU-04 / HU-21)
-  if (user.role === 'guest' && !isGuestModelAllowed(user.id, model)) {
+  if (user.role === 'guest' && !isGuestModelAllowed(user.id, effectiveLookupModel)) {
     return jsonResponse(
       {
-        error: `Access to model "${model}" is not allowed for this guest account.`,
+        error: `Access to model "${effectiveLookupModel}" is not allowed for this guest account.`,
         code: 'model_access_denied',
       },
       403,
     );
   }
 
-  const modelRow = db
-    .prepare(
-      `SELECT m.full_id, m.model_id, m.provider_id, m.disabled_by_admin
-       FROM models m
-       JOIN providers p ON p.id = m.provider_id
-       WHERE m.full_id = ? AND m.active = 1 AND p.enabled = 1`,
-    )
-    .get(model) as
+  let routeFlow: RoutingFlowRecord | null = null;
+  let modelRow:
     | { full_id: string; model_id: string; provider_id: string; disabled_by_admin: number }
     | undefined;
+  let providerRow: Record<string, unknown> | undefined;
 
-  if (
-    !modelRow ||
-    Number(modelRow.disabled_by_admin ?? 0) === 1 ||
-    isProviderOrAllKeysDraining(modelRow.provider_id)
-  ) {
-    return jsonResponse(
-      {
-        error: `No active provider or model is configured for "${model}" yet.`,
-        code: 'model_not_found',
-      },
-      404,
-    );
+  if (isVirtualRoute) {
+    routeFlow = routeSlug ? getEnabledRoutingFlowBySlug(db, routeSlug) : null;
+    if (!routeFlow) {
+      return jsonResponse(
+        {
+          error: `No active routing flow is configured for "${model}" yet.`,
+          code: 'model_not_found',
+        },
+        404,
+      );
+    }
+  } else {
+    modelRow = db
+      .prepare(
+        `SELECT m.full_id, m.model_id, m.provider_id, m.disabled_by_admin
+         FROM models m
+         JOIN providers p ON p.id = m.provider_id
+         WHERE m.full_id = ? AND m.active = 1 AND p.enabled = 1`,
+      )
+      .get(model) as
+      | { full_id: string; model_id: string; provider_id: string; disabled_by_admin: number }
+      | undefined;
+
+    if (
+      !modelRow ||
+      Number(modelRow.disabled_by_admin ?? 0) === 1 ||
+      isProviderOrAllKeysDraining(modelRow.provider_id)
+    ) {
+      return jsonResponse(
+        {
+          error: `No active provider or model is configured for "${model}" yet.`,
+          code: 'model_not_found',
+        },
+        404,
+      );
+    }
+
+    providerRow = db
+      .prepare(`SELECT * FROM providers WHERE id = ? AND enabled = 1`)
+      .get(modelRow.provider_id) as Record<string, unknown> | undefined;
+
+    if (!providerRow) {
+      return jsonResponse(
+        {
+          error: `Provider "${modelRow.provider_id}" is not enabled.`,
+          code: 'provider_unavailable',
+        },
+        503,
+      );
+    }
   }
 
-  const providerRow = db
-    .prepare(`SELECT * FROM providers WHERE id = ? AND enabled = 1`)
-    .get(modelRow.provider_id) as Record<string, unknown> | undefined;
-
-  if (!providerRow) {
-    return jsonResponse(
-      {
-        error: `Provider "${modelRow.provider_id}" is not enabled.`,
-        code: 'provider_unavailable',
-      },
-      503,
-    );
-  }
+  const effectiveModelFullId = routeFlow ? routeFlow.virtualModelId : modelRow!.full_id;
+  const effectiveProviderId = routeFlow ? 'route' : modelRow!.provider_id;
 
   // Normalize and validate multimodal messages (text + base64 image attachments)
   let normalizedMsgs: {
@@ -521,7 +577,7 @@ export async function handlePlaygroundChat(
           role: 'assistant',
           content: safeContent,
           reasoningContent: safeReasoning,
-          modelFullId: modelRow.full_id,
+          modelFullId: effectiveModelFullId,
           metrics,
         },
         Math.floor(nowFn() / 1000),
@@ -548,7 +604,7 @@ export async function handlePlaygroundChat(
         user.id,
         boundChatId,
         {
-          modelFullId: modelRow.full_id,
+          modelFullId: effectiveModelFullId,
           settings: chatSettings,
         },
         nowSec,
@@ -564,7 +620,7 @@ export async function handlePlaygroundChat(
             role: 'user',
             content: normalizedMsgs.lastUserText,
             attachments: normalizedMsgs.lastUserAttachments,
-            modelFullId: modelRow.full_id,
+            modelFullId: effectiveModelFullId,
           },
           nowSec,
         );
@@ -585,7 +641,7 @@ export async function handlePlaygroundChat(
     (rawBody.stream !== false && accept.includes('text/event-stream'));
 
   const upstreamPayload: Record<string, unknown> = {
-    model: modelRow.full_id,
+    model: effectiveModelFullId,
     messages,
     stream: wantsStream,
   };
@@ -599,7 +655,7 @@ export async function handlePlaygroundChat(
     upstreamPayload.reasoning_effort = reasoningEffort;
   } else if (
     hasExplicitReasoningEffort &&
-    modelRow.provider_id === 'nvidia-nim' &&
+    effectiveProviderId === 'nvidia-nim' &&
     rawBody.chat_template_kwargs === undefined
   ) {
     upstreamPayload.chat_template_kwargs = { enable_thinking: false };
@@ -620,20 +676,38 @@ export async function handlePlaygroundChat(
   const startedAtMs = nowFn();
   let routerRes: Response;
   try {
-    routerRes = await executeChatCompletions({
-      db,
-      masterKey,
-      registry,
-      fetchImpl: opts.fetchImpl ?? globalThis.fetch,
-      upstreamTls: opts.upstreamTls,
-      now: nowFn,
-      userId: user.id,
-      modelFullId: modelRow.full_id,
-      modelId: modelRow.model_id,
-      providerRow,
-      requestBody: upstreamPayload,
-      signal: boundChatId ? undefined : opts.signal,
-    });
+    routerRes = routeFlow
+      ? await executeRoutedChatCompletions({
+          db,
+          masterKey,
+          registry,
+          fetchImpl: opts.fetchImpl ?? globalThis.fetch,
+          allowLocalhost: opts.allowLocalhost,
+          upstreamTls: opts.upstreamTls,
+          now: nowFn,
+          userId: user.id,
+          userRole: user.role,
+          requestedModel: effectiveModelFullId,
+          requestBody: upstreamPayload,
+          signal: boundChatId ? undefined : opts.signal,
+          isGuestModelAllowed: (uId, mId) => isGuestModelAllowed(uId, mId),
+          isProviderOrAllKeysDraining,
+        })
+      : await executeChatCompletions({
+          db,
+          masterKey,
+          registry,
+          fetchImpl: opts.fetchImpl ?? globalThis.fetch,
+          allowLocalhost: opts.allowLocalhost,
+          upstreamTls: opts.upstreamTls,
+          now: nowFn,
+          userId: user.id,
+          modelFullId: modelRow!.full_id,
+          modelId: modelRow!.model_id,
+          providerRow: providerRow!,
+          requestBody: upstreamPayload,
+          signal: boundChatId ? undefined : opts.signal,
+        });
   } catch (err) {
     const errMsg = redactSecretsInText(
       err instanceof Error ? err.message : 'Playground upstream request failed.',
@@ -642,8 +716,8 @@ export async function handlePlaygroundChat(
       db,
       'error',
       'system',
-      `Playground request failed for "${modelRow.full_id}": ${errMsg}`,
-      { userId: user.id, modelFullId: modelRow.full_id, providerId: modelRow.provider_id },
+      `Playground request failed for "${effectiveModelFullId}": ${errMsg}`,
+      { userId: user.id, modelFullId: effectiveModelFullId, providerId: effectiveProviderId },
       Math.floor(nowFn() / 1000),
     );
     if (boundChatId) {
@@ -676,11 +750,11 @@ export async function handlePlaygroundChat(
       db,
       'error',
       'system',
-      `Playground error (HTTP ${routerRes.status}) on "${modelRow.full_id}": ${errDetail}`,
+      `Playground error (HTTP ${routerRes.status}) on "${effectiveModelFullId}": ${errDetail}`,
       {
         userId: user.id,
-        modelFullId: modelRow.full_id,
-        providerId: modelRow.provider_id,
+        modelFullId: effectiveModelFullId,
+        providerId: effectiveProviderId,
         httpStatus: routerRes.status,
         ...(errCode ? { errorCode: errCode } : {}),
       },
@@ -1079,6 +1153,7 @@ export async function handlePlaygroundChat(
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
+      ...extractRouteHeaders(routerRes.headers),
     });
     const failoverCount = routerRes.headers.get('x-bifrost-failover-count');
     if (failoverCount) {
@@ -1150,36 +1225,40 @@ export async function handlePlaygroundChat(
       }
     }
 
-    return jsonResponse({
-      ...rawJson,
-      model: typeof rawJson.model === 'string' ? rawJson.model : model,
-      choices,
-      content,
-      ...(reasoningContent !== undefined ? { reasoningContent } : {}),
-      reasoningEffort,
-      ttftMs,
-      ttft_ms: ttftMs,
-      tokensPerSec,
-      tokens_per_sec: tokensPerSec,
-      durationMs,
-      usage: {
-        ...u,
-        promptTokens,
-        completionTokens,
-        reasoningTokens,
-        cachedTokens,
-        totalTokens,
-        prompt_tokens: promptTokens,
-        completion_tokens: completionTokens,
-        reasoning_tokens: reasoningTokens,
-        cached_tokens: cachedTokens,
-        total_tokens: totalTokens,
-        completion_tokens_details: {
-          ...compDetails,
+    return jsonResponse(
+      {
+        ...rawJson,
+        model: typeof rawJson.model === 'string' ? rawJson.model : model,
+        choices,
+        content,
+        ...(reasoningContent !== undefined ? { reasoningContent } : {}),
+        reasoningEffort,
+        ttftMs,
+        ttft_ms: ttftMs,
+        tokensPerSec,
+        tokens_per_sec: tokensPerSec,
+        durationMs,
+        usage: {
+          ...u,
+          promptTokens,
+          completionTokens,
+          reasoningTokens,
+          cachedTokens,
+          totalTokens,
+          prompt_tokens: promptTokens,
+          completion_tokens: completionTokens,
           reasoning_tokens: reasoningTokens,
+          cached_tokens: cachedTokens,
+          total_tokens: totalTokens,
+          completion_tokens_details: {
+            ...compDetails,
+            reasoning_tokens: reasoningTokens,
+          },
         },
       },
-    });
+      200,
+      extractRouteHeaders(routerRes.headers),
+    );
   } catch (err) {
     const errMsg = redactSecretsInText(
       err instanceof Error ? err.message : 'Failed to read upstream Playground response.',

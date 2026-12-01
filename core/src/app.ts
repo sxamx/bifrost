@@ -113,8 +113,23 @@ import {
   checkUserDailyQuotaUtc,
   executeChatCompletions,
   executeEmbeddings,
+  executeRoutedChatCompletions,
   parseRateLimitHeaders,
 } from './router.js';
+import {
+  RoutingFlowValidationError,
+  buildVirtualRouteModelCatalogEntry,
+  createRoutingFlow,
+  deleteRoutingFlow,
+  extractVirtualRouteSlug,
+  formatVirtualRouteModelId,
+  getEnabledRoutingFlowBySlug,
+  getRoutingFlowByIdOrSlug,
+  isVirtualRouteModelId,
+  listRoutingFlows,
+  simulateRoutingFlow,
+  updateRoutingFlow,
+} from './routing-flows.js';
 import {
   type ProviderManifest,
   buildProviderAuthHeaders,
@@ -3366,6 +3381,19 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
           : formatModelRow(r),
       );
 
+    const enabledRoutes = listRoutingFlows(db, { enabledOnly: true }).filter((flow) =>
+      user.role === 'admin'
+        ? true
+        : isGuestModelAllowed(user.id, flow.virtualModelId, 'route'),
+    );
+    const virtualRouteEntries = enabledRoutes.map((flow) =>
+      buildVirtualRouteModelCatalogEntry(db, flow, {
+        isProviderOrAllKeysDraining,
+        modelsDevSnapshot: hasCachedModelsDev ? snapshot : undefined,
+      }),
+    );
+    models = [...models, ...virtualRouteEntries];
+
     if (providerFilter) {
       models = models.filter((m) => m.providerId.toLowerCase() === providerFilter);
     }
@@ -3550,6 +3578,45 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
 
     if (!decodedFullId) {
       return c.json({ error: 'Model identifier is required.' }, 400);
+    }
+
+    if (isVirtualRouteModelId(decodedFullId)) {
+      const routeSlug = extractVirtualRouteSlug(decodedFullId);
+      const canonicalVirtualId = routeSlug
+        ? formatVirtualRouteModelId(routeSlug)
+        : decodedFullId;
+
+      if (user.role === 'guest' && !isGuestModelAllowed(user.id, canonicalVirtualId, 'route')) {
+        return c.json(
+          { error: `You do not have access to model "${canonicalVirtualId}".` },
+          403,
+        );
+      }
+
+      const routeFlow = routeSlug ? getEnabledRoutingFlowBySlug(db, routeSlug) : null;
+      if (!routeFlow) {
+        return c.json({ error: `Model "${decodedFullId}" not found.` }, 404);
+      }
+
+      if (isBenchmarks) {
+        return c.json(
+          { error: `Benchmarks are not available for virtual routing flow "${canonicalVirtualId}".` },
+          404,
+        );
+      }
+
+      const snapshot = readCachedModelsDevSnapshot(db);
+      const hasCachedModelsDev =
+        Object.keys(snapshot.api).length > 0 || Object.keys(snapshot.canonical).length > 0;
+      const entry = buildVirtualRouteModelCatalogEntry(db, routeFlow, {
+        isProviderOrAllKeysDraining,
+        modelsDevSnapshot: hasCachedModelsDev ? snapshot : undefined,
+      });
+
+      return c.json({
+        model: entry,
+        ...entry,
+      });
     }
 
     const modelRow = db
@@ -4439,11 +4506,195 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
       acceptHeader: c.req.header('accept'),
       signal: c.req.raw.signal,
       fetchImpl,
+      allowLocalhost: effectiveAllowLocalhostUpstreams,
       upstreamTls: options.upstreamTls,
       now,
       isGuestModelAllowed: (userId, modelFullId) => isGuestModelAllowed(userId, modelFullId),
       isProviderOrAllKeysDraining,
     });
+  });
+
+  // --- Conditional Routing Flows Admin CRUD & Simulator (Issue #129) ---
+
+  app.get('/api/routes', (c) => {
+    const user = c.get('user');
+    if (user.role !== 'admin') {
+      return c.json({ error: 'Administrator privileges required.' }, 403);
+    }
+    return c.json({ routes: listRoutingFlows(db) });
+  });
+
+  app.get('/api/routes/:id', (c) => {
+    const user = c.get('user');
+    if (user.role !== 'admin') {
+      return c.json({ error: 'Administrator privileges required.' }, 403);
+    }
+    let idOrSlug = c.req.param('id') ?? '';
+    try {
+      idOrSlug = decodeURIComponent(idOrSlug);
+    } catch {
+      return c.json({ error: 'Invalid route identifier encoding.' }, 400);
+    }
+    const route = getRoutingFlowByIdOrSlug(db, idOrSlug);
+    if (!route) {
+      return c.json({ error: `Routing flow "${idOrSlug}" not found.` }, 404);
+    }
+    return c.json({ route });
+  });
+
+  app.post('/api/routes', async (c) => {
+    const user = c.get('user');
+    if (user.role !== 'admin') {
+      return c.json({ error: 'Administrator privileges required.' }, 403);
+    }
+
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON request body.' }, 400);
+    }
+
+    try {
+      const route = createRoutingFlow(db, body, nowSeconds());
+      writeSystemLog(
+        db,
+        'info',
+        'system',
+        `Admin created conditional routing flow "${route.virtualModelId}"`,
+        {
+          adminUserId: user.id,
+          routeId: route.id,
+          slug: route.slug,
+          nodeCount: route.graph.nodes.length,
+          edgeCount: route.graph.edges.length,
+        },
+        nowSeconds(),
+      );
+      return c.json({ route }, 201);
+    } catch (err) {
+      if (err instanceof RoutingFlowValidationError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  app.put('/api/routes/:id', async (c) => {
+    const user = c.get('user');
+    if (user.role !== 'admin') {
+      return c.json({ error: 'Administrator privileges required.' }, 403);
+    }
+
+    let idOrSlug = c.req.param('id') ?? '';
+    try {
+      idOrSlug = decodeURIComponent(idOrSlug);
+    } catch {
+      return c.json({ error: 'Invalid route identifier encoding.' }, 400);
+    }
+
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON request body.' }, 400);
+    }
+
+    try {
+      const route = updateRoutingFlow(db, idOrSlug, body, nowSeconds());
+      writeSystemLog(
+        db,
+        'info',
+        'system',
+        `Admin updated conditional routing flow "${route.virtualModelId}"`,
+        {
+          adminUserId: user.id,
+          routeId: route.id,
+          slug: route.slug,
+          enabled: route.enabled,
+          nodeCount: route.graph.nodes.length,
+          edgeCount: route.graph.edges.length,
+        },
+        nowSeconds(),
+      );
+      return c.json({ route });
+    } catch (err) {
+      if (err instanceof RoutingFlowValidationError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  app.delete('/api/routes/:id', (c) => {
+    const user = c.get('user');
+    if (user.role !== 'admin') {
+      return c.json({ error: 'Administrator privileges required.' }, 403);
+    }
+
+    let idOrSlug = c.req.param('id') ?? '';
+    try {
+      idOrSlug = decodeURIComponent(idOrSlug);
+    } catch {
+      return c.json({ error: 'Invalid route identifier encoding.' }, 400);
+    }
+
+    try {
+      const deleted = deleteRoutingFlow(db, idOrSlug);
+      writeSystemLog(
+        db,
+        'info',
+        'system',
+        `Admin deleted conditional routing flow "route/${deleted.slug}"`,
+        { adminUserId: user.id, routeId: deleted.id, slug: deleted.slug },
+        nowSeconds(),
+      );
+      return c.json({ ok: true, id: deleted.id, slug: deleted.slug });
+    } catch (err) {
+      if (err instanceof RoutingFlowValidationError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/routes/:id/simulate', async (c) => {
+    const user = c.get('user');
+    if (user.role !== 'admin') {
+      return c.json({ error: 'Administrator privileges required.' }, 403);
+    }
+
+    let idOrSlug = c.req.param('id') ?? '';
+    try {
+      idOrSlug = decodeURIComponent(idOrSlug);
+    } catch {
+      return c.json({ error: 'Invalid route identifier encoding.' }, 400);
+    }
+
+    const route = getRoutingFlowByIdOrSlug(db, idOrSlug);
+    if (!route) {
+      return c.json({ error: `Routing flow "${idOrSlug}" not found.` }, 404);
+    }
+
+    let body: unknown = {};
+    const rawText = await c.req.text();
+    if (rawText.trim().length > 0) {
+      try {
+        body = JSON.parse(rawText);
+      } catch {
+        return c.json({ error: 'Invalid JSON request body.' }, 400);
+      }
+    }
+
+    try {
+      const result = simulateRoutingFlow(route, body);
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof RoutingFlowValidationError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
   });
 
   // --- HU-43: Encrypted Per-Account Playground Chat History (strictly isolated by user.id, no admin override) ---
@@ -5060,9 +5311,21 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
         };
       });
 
+    const enabledRoutes = listRoutingFlows(db, { enabledOnly: true }).filter((flow) =>
+      user.role === 'admin'
+        ? true
+        : isGuestModelAllowed(user.id, flow.virtualModelId, 'route'),
+    );
+    const routeData = enabledRoutes.map((flow) => ({
+      id: flow.virtualModelId,
+      object: 'model' as const,
+      created: flow.createdAt,
+      owned_by: 'bifrost-route',
+    }));
+
     return c.json({
       object: 'list',
-      data,
+      data: [...data, ...routeData],
     });
   });
 
@@ -5106,6 +5369,27 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
         ),
         400,
       );
+    }
+
+    if (isVirtualRouteModelId(requestedModel)) {
+      return executeRoutedChatCompletions({
+        db,
+        masterKey,
+        registry,
+        fetchImpl,
+        allowLocalhost: effectiveAllowLocalhostUpstreams,
+        dnsLookup,
+        upstreamTls: options.upstreamTls,
+        now,
+        userId: user.id,
+        userRole: user.role,
+        internalApiKeyId: c.get('apiKeyId') ?? null,
+        requestedModel,
+        requestBody: body,
+        signal: c.req.raw.signal,
+        isGuestModelAllowed,
+        isProviderOrAllKeysDraining,
+      });
     }
 
     if (user.role === 'guest' && !isGuestModelAllowed(user.id, requestedModel)) {

@@ -808,8 +808,16 @@ export interface ProviderModelItem {
   isFree?: boolean;
   firstSeenAt?: number;
   active?: boolean;
+  available?: boolean;
   disabledByAdmin?: boolean;
   hasCatalogInfo?: boolean;
+  isVirtualRoute?: boolean;
+  routeId?: string | null;
+  routeSlug?: string | null;
+  routeName?: string | null;
+  routeDescription?: string | null;
+  routeNodeCount?: number;
+  routeModels?: string[];
 }
 
 export interface ProviderSummary {
@@ -922,4 +930,90 @@ export interface SystemUpdateStatus {
   dockerImageReady?: boolean | null;
   dockerImageBuilding?: boolean;
   error?: string | null;
+}
+
+/* Conditional Routing Flows — Virtual `route/<slug>` Models (Issue #129) */
+
+export type RoutingEdgeCondition =
+  | 'on_rate_limit'
+  | 'on_modality_unsupported'
+  | 'on_other_error'
+  | 'on_any_error';
+
+export type RoutingErrorCategory =
+  | 'rate_limit'
+  | 'modality_not_supported'
+  | 'other_error';
+
+export type RoutingFlowSimulationOutcome = 'ok' | RoutingErrorCategory;
+
+export interface RoutingFlowNode {
+  id: string;
+  modelFullId: string;
+  label?: string | null;
+  position: {
+    x: number;
+    y: number;
+  };
+}
+
+export interface RoutingFlowEdge {
+  id: string;
+  sourceNodeId: string;
+  targetNodeId: string;
+  condition: RoutingEdgeCondition;
+  priority: number;
+}
+
+export interface RoutingFlowGraph {
+  nodes: RoutingFlowNode[];
+  edges: RoutingFlowEdge[];
+}
+
+export interface RoutingFlow {
+  id: string;
+  slug: string;
+  virtualModelId: string;
+  name: string;
+  description: string | null;
+  enabled: boolean;
+  entryNodeId: string;
+  graph: RoutingFlowGraph;
+  maxHops: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CreateRoutingFlowInput {
+  slug: string;
+  name: string;
+  description?: string | null;
+  enabled?: boolean;
+  entryNodeId: string;
+  graph: RoutingFlowGraph;
+  maxHops?: number;
+}
+
+export type UpdateRoutingFlowInput = Partial<CreateRoutingFlowInput>;
+
+export interface RoutingFlowSimulationStep {
+  hop: number;
+  nodeId: string;
+  modelFullId: string;
+  result: RoutingFlowSimulationOutcome;
+  matchedEdgeId: string | null;
+  matchedCondition: RoutingEdgeCondition | null;
+  nextNodeId: string | null;
+}
+
+export interface RoutingFlowSimulationResult {
+  routeId: string;
+  slug: string;
+  virtualModelId: string;
+  outcome: 'resolved' | 'failed';
+  resolvedNodeId: string | null;
+  resolvedModelFullId: string | null;
+  hops: number;
+  maxHops: number;
+  steps: RoutingFlowSimulationStep[];
 }

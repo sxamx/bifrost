@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { generateSessionToken, hashPassword, sha256Hex } from './crypto.js';
 import { writeSystemLog } from './db.js';
+import { extractVirtualRouteSlug } from './routing-flows.js';
 
 export type QuotaResetMode = 'utc_midnight' | 'rolling_24h';
 
@@ -75,15 +76,24 @@ function validateAndNormalizeAllowedModels(
       throw new UserHttpError(400, 'Each entry in "allowedModels" must be a string.');
     }
     const trimmed = item.trim();
-    if (!trimmed || trimmed.length > 200 || !MODEL_ACCESS_PATTERN_RE.test(trimmed)) {
+    const isRoutePattern = trimmed.toLowerCase().startsWith('route/');
+    const normalized = isRoutePattern ? trimmed.toLowerCase() : trimmed;
+    const isValidRoutePattern =
+      !isRoutePattern || normalized === 'route/*' || extractVirtualRouteSlug(normalized) !== null;
+    if (
+      !normalized ||
+      normalized.length > 200 ||
+      !MODEL_ACCESS_PATTERN_RE.test(normalized) ||
+      !isValidRoutePattern
+    ) {
       throw new UserHttpError(
         400,
-        `Invalid model identifier "${trimmed}" in "allowedModels". Expected "provider/model", "provider/*", or "*".`,
+        `Invalid model identifier "${trimmed}" in "allowedModels". Expected "provider/model", "provider/*", "route/<slug>", "route/*", or "*".`,
       );
     }
-    if (!seen.has(trimmed)) {
-      seen.add(trimmed);
-      deduped.push(trimmed);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      deduped.push(normalized);
     }
   }
 

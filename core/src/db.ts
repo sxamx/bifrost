@@ -249,6 +249,22 @@ CREATE TABLE IF NOT EXISTS quota_calibration_snapshots (
 );
 
 CREATE INDEX IF NOT EXISTS idx_quota_cal_gran_bucket ON quota_calibration_snapshots(granularity, bucket_start);
+
+-- Rutas condicionales expuestas como modelos virtuales route/<slug> (Issue #129)
+CREATE TABLE IF NOT EXISTS routing_flows (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  description TEXT,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  entry_node_id TEXT NOT NULL,
+  graph_json TEXT NOT NULL,
+  max_hops INTEGER NOT NULL DEFAULT 6,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_routing_flows_enabled ON routing_flows(enabled);
 `;
 
 function ensureNodesColumns(db: DatabaseSync): void {

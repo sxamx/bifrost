@@ -1205,4 +1205,184 @@ describe('panel/src/api.ts', () => {
       });
     });
   });
+
+  describe('Conditional Routing Flows API & virtual route models (Issue #129)', () => {
+    const sampleRoutePayload = {
+      id: 'route-uuid-1',
+      slug: 'smart-vision',
+      virtualModelId: 'route/smart-vision',
+      name: 'Smart Vision Fallback',
+      description: 'Falls back to vision model when modality is unsupported',
+      enabled: true,
+      entryNodeId: 'n1',
+      maxHops: 4,
+      createdAt: 1763500000,
+      updatedAt: 1763500100,
+      graph: {
+        nodes: [
+          { id: 'n1', modelFullId: 'groq/llama-3.3-70b', label: 'Fast Text', position: { x: 0, y: 0 } },
+          { id: 'n2', modelFullId: 'openrouter/gemini-2.0-flash:free', label: 'Vision', position: { x: 240, y: 0 } },
+        ],
+        edges: [
+          {
+            id: 'e1',
+            sourceNodeId: 'n1',
+            targetNodeId: 'n2',
+            condition: 'on_modality_unsupported',
+            priority: 1,
+          },
+        ],
+      },
+    };
+
+    it('lists, creates, updates, deletes, and simulates conditional routing flows', async () => {
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse({ routes: [sampleRoutePayload] }))
+        .mockResolvedValueOnce(jsonResponse({ route: sampleRoutePayload }, 201))
+        .mockResolvedValueOnce(
+          jsonResponse({
+            route: {
+              ...sampleRoutePayload,
+              slug: 'smart-vision-v2',
+              virtualModelId: 'route/smart-vision-v2',
+              name: 'Smart Vision V2',
+            },
+          })
+        )
+        .mockResolvedValueOnce(
+          jsonResponse({
+            routeId: 'route-uuid-1',
+            slug: 'smart-vision-v2',
+            virtualModelId: 'route/smart-vision-v2',
+            outcome: 'resolved',
+            resolvedNodeId: 'n2',
+            resolvedModelFullId: 'openrouter/gemini-2.0-flash:free',
+            hops: 2,
+            maxHops: 4,
+            steps: [
+              {
+                hop: 1,
+                nodeId: 'n1',
+                modelFullId: 'groq/llama-3.3-70b',
+                result: 'modality_not_supported',
+                matchedEdgeId: 'e1',
+                matchedCondition: 'on_modality_unsupported',
+                nextNodeId: 'n2',
+              },
+              {
+                hop: 2,
+                nodeId: 'n2',
+                modelFullId: 'openrouter/gemini-2.0-flash:free',
+                result: 'ok',
+                matchedEdgeId: null,
+                matchedCondition: null,
+                nextNodeId: null,
+              },
+            ],
+          })
+        )
+        .mockResolvedValueOnce(
+          jsonResponse({ ok: true, id: 'route-uuid-1', slug: 'smart-vision-v2' })
+        );
+
+      const listed = await api.listRoutes();
+      expect(listed).toHaveLength(1);
+      expect(listed[0]?.virtualModelId).toBe('route/smart-vision');
+      expect(listed[0]?.graph.edges[0]?.condition).toBe('on_modality_unsupported');
+
+      const created = await api.createRoute({
+        slug: 'smart-vision',
+        name: 'Smart Vision Fallback',
+        description: 'Falls back to vision model when modality is unsupported',
+        entryNodeId: 'n1',
+        maxHops: 4,
+        graph: {
+          nodes: [
+            { id: 'n1', modelFullId: 'groq/llama-3.3-70b', label: 'Fast Text', position: { x: 0, y: 0 } },
+            { id: 'n2', modelFullId: 'openrouter/gemini-2.0-flash:free', label: 'Vision', position: { x: 240, y: 0 } },
+          ],
+          edges: [
+            {
+              id: 'e1',
+              sourceNodeId: 'n1',
+              targetNodeId: 'n2',
+              condition: 'on_modality_unsupported',
+              priority: 1,
+            },
+          ],
+        },
+      });
+      expect(created.id).toBe('route-uuid-1');
+      expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/routes');
+      expect(fetchMock.mock.calls[1]?.[1]?.method).toBe('POST');
+
+      const updated = await api.updateRoute('route-uuid-1', {
+        slug: 'smart-vision-v2',
+        name: 'Smart Vision V2',
+      });
+      expect(updated.slug).toBe('smart-vision-v2');
+      expect(updated.virtualModelId).toBe('route/smart-vision-v2');
+      expect(fetchMock.mock.calls[2]?.[0]).toBe('/api/routes/route-uuid-1');
+      expect(fetchMock.mock.calls[2]?.[1]?.method).toBe('PUT');
+
+      const sim = await api.simulateRoute('route-uuid-1', {
+        n1: 'modality_not_supported',
+        n2: 'ok',
+      });
+      expect(sim.outcome).toBe('resolved');
+      expect(sim.resolvedNodeId).toBe('n2');
+      expect(sim.hops).toBe(2);
+      expect(sim.steps).toHaveLength(2);
+      expect(sim.steps[0]?.matchedCondition).toBe('on_modality_unsupported');
+      expect(fetchMock.mock.calls[3]?.[0]).toBe('/api/routes/route-uuid-1/simulate');
+
+      const deleted = await api.deleteRoute('route-uuid-1');
+      expect(deleted).toEqual({ ok: true, id: 'route-uuid-1', slug: 'smart-vision-v2' });
+      expect(fetchMock.mock.calls[4]?.[1]?.method).toBe('DELETE');
+    });
+
+    it('normalizes virtual route/<slug> entries in getModels and getModel', async () => {
+      const virtualModelRaw = {
+        fullId: 'route/smart-vision',
+        providerId: 'route',
+        providerName: 'Rutas',
+        modelId: 'smart-vision',
+        name: 'Smart Vision Fallback',
+        modalities: { input: ['text', 'image'], output: ['text'] },
+        capabilities: { tools: true, reasoning: false, structuredOutput: true },
+        active: true,
+        available: true,
+        disabledByAdmin: false,
+        isVirtualRoute: true,
+        routeId: 'route-uuid-1',
+        routeSlug: 'smart-vision',
+        routeName: 'Smart Vision Fallback',
+        routeNodeCount: 2,
+        routeModels: ['groq/llama-3.3-70b', 'openrouter/gemini-2.0-flash:free'],
+      };
+
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse({ models: [virtualModelRaw] }))
+        .mockResolvedValueOnce(jsonResponse({ model: virtualModelRaw }));
+
+      const models = await api.getModels();
+      expect(models).toHaveLength(1);
+      expect(models[0]?.isVirtualRoute).toBe(true);
+      expect(models[0]?.routeId).toBe('route-uuid-1');
+      expect(models[0]?.routeSlug).toBe('smart-vision');
+      expect(models[0]?.routeName).toBe('Smart Vision Fallback');
+      expect(models[0]?.routeNodeCount).toBe(2);
+      expect(models[0]?.routeModels).toEqual([
+        'groq/llama-3.3-70b',
+        'openrouter/gemini-2.0-flash:free',
+      ]);
+      expect(models[0]?.available).toBe(true);
+      expect(models[0]?.modalities?.input).toEqual(['text', 'image']);
+
+      const detail = await api.getModel('route/smart-vision');
+      expect(detail.fullId).toBe('route/smart-vision');
+      expect(detail.isVirtualRoute).toBe(true);
+      expect(detail.routeNodeCount).toBe(2);
+    });
+  });
 });
