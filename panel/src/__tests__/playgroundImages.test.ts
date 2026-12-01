@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  MAX_RAW_PLAYGROUND_IMAGE_BYTES,
   estimateDataUrlByteSize,
   extractMimeFromDataUrl,
   formatBytesCompact,
@@ -10,6 +11,9 @@ import {
 import type { ProviderModelItem } from '../types';
 
 describe('panel/src/utils/playgroundImages.ts', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
   it('validates allowed image MIME types and rejects SVG / non-image formats', () => {
     expect(isAllowedPlaygroundImageMime('image/jpeg')).toBe(true);
     expect(isAllowedPlaygroundImageMime('image/png')).toBe(true);
@@ -80,5 +84,43 @@ describe('panel/src/utils/playgroundImages.ts', () => {
 
     const pdfFile = new File(['%PDF-1.4'], 'doc.pdf', { type: 'application/pdf' });
     await expect(preparePlaygroundImageFile(pdfFile)).rejects.toThrow(/no admitido/i);
+
+    const emptyMimeFile = new File(['raw-bytes'], 'unknown.bin', { type: '' });
+    await expect(preparePlaygroundImageFile(emptyMimeFile)).rejects.toThrow(
+      /desconocido.*no admitido/i
+    );
+  });
+
+  it('rejects empty files and files exceeding MAX_RAW_PLAYGROUND_IMAGE_BYTES before reading', async () => {
+    const readSpy = vi.fn();
+    class SpyFileReader {
+      readAsDataURL = readSpy;
+    }
+    vi.stubGlobal('FileReader', SpyFileReader);
+
+    const emptyFile = new File([], 'empty.png', { type: 'image/png' });
+    await expect(preparePlaygroundImageFile(emptyFile)).rejects.toThrow(/vacía/i);
+
+    const hugeFile = new File(['x'], 'huge.png', { type: 'image/png' });
+    Object.defineProperty(hugeFile, 'size', { value: MAX_RAW_PLAYGROUND_IMAGE_BYTES + 1 });
+    await expect(preparePlaygroundImageFile(hugeFile)).rejects.toThrow(/20 MiB/i);
+
+    expect(readSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects invalid originalDataUrl without falling back silently to file.type', async () => {
+    class MalformedFileReader {
+      result: string | null = null;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readAsDataURL() {
+        this.result = 'data:application/octet-stream;base64,aGVsbG8=';
+        this.onload?.();
+      }
+    }
+    vi.stubGlobal('FileReader', MalformedFileReader);
+
+    const fakePng = new File(['hello'], 'spoofed.png', { type: 'image/png' });
+    await expect(preparePlaygroundImageFile(fakePng)).rejects.toThrow(/cabecera Base64/i);
   });
 });

@@ -4,6 +4,7 @@ export const MAX_PLAYGROUND_ATTACHMENTS = 4;
 export const TARGET_PLAYGROUND_IMAGE_BYTES = 512 * 1024; // 512 KiB target compression
 export const MAX_PLAYGROUND_IMAGE_BYTES = 768 * 1024; // 768 KiB backend ceiling per image
 export const MAX_PLAYGROUND_TOTAL_ATTACHMENT_BYTES = 2 * 1024 * 1024; // 2 MiB total per message
+export const MAX_RAW_PLAYGROUND_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MiB pre-read safety ceiling
 
 export const ALLOWED_PLAYGROUND_IMAGE_MIMES = new Set<PlaygroundImageMimeType>([
   'image/jpeg',
@@ -99,26 +100,32 @@ function renderCompressedCanvas(
   const canvas = document.createElement('canvas');
   canvas.width = targetW;
   canvas.height = targetH;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
 
-  if (mimeType === 'image/jpeg') {
-    // Fill transparent regions cleanly with white when falling back to JPEG
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, targetW, targetH);
+    if (mimeType === 'image/jpeg') {
+      // Fill transparent regions cleanly with white when falling back to JPEG
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, targetW, targetH);
+    }
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+
+    const dataUrl = canvas.toDataURL(mimeType, quality);
+    const actualMime = extractMimeFromDataUrl(dataUrl);
+    if (!actualMime) return null;
+    return {
+      dataUrl,
+      mimeType: actualMime,
+      sizeBytes: estimateDataUrlByteSize(dataUrl),
+    };
+  } finally {
+    // Release backing bitmap buffer immediately after encoding
+    canvas.width = 0;
+    canvas.height = 0;
   }
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(img, 0, 0, targetW, targetH);
-
-  const dataUrl = canvas.toDataURL(mimeType, quality);
-  const actualMime = extractMimeFromDataUrl(dataUrl);
-  if (!actualMime) return null;
-  return {
-    dataUrl,
-    mimeType: actualMime,
-    sizeBytes: estimateDataUrlByteSize(dataUrl),
-  };
 }
 
 export async function preparePlaygroundImageFile(file: File): Promise<PlaygroundImageAttachment> {
@@ -137,9 +144,27 @@ export async function preparePlaygroundImageFile(file: File): Promise<Playground
     );
   }
 
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    throw new Error(`La imagen «${safeName ?? 'adjunta'}» está vacía y no se puede adjuntar.`);
+  }
+
+  if (file.size > MAX_RAW_PLAYGROUND_IMAGE_BYTES) {
+    throw new Error(
+      `La imagen «${safeName ?? 'adjunta'}» (${formatBytesCompact(file.size)}) supera el máximo permitido de 20 MiB antes de comprimirla.`
+    );
+  }
+
   const originalDataUrl = await readFileAsDataUrl(file);
-  const originalMime = extractMimeFromDataUrl(originalDataUrl) ?? rawType;
-  const originalBytes = estimateDataUrlByteSize(originalDataUrl) || file.size;
+  const originalMime = extractMimeFromDataUrl(originalDataUrl);
+  if (!originalMime) {
+    throw new Error(
+      `La imagen «${safeName ?? 'adjunta'}» no tiene una cabecera Base64 de imagen válida (JPG, PNG, WebP o GIF).`
+    );
+  }
+  const originalBytes = estimateDataUrlByteSize(originalDataUrl);
+  if (originalBytes <= 0) {
+    throw new Error(`La imagen «${safeName ?? 'adjunta'}» no contiene datos válidos.`);
+  }
 
   // Keep images already within the 512 KiB target untouched (preserves animated GIFs & lossless PNGs)
   if (originalBytes > 0 && originalBytes <= TARGET_PLAYGROUND_IMAGE_BYTES) {

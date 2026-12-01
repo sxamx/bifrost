@@ -6,7 +6,6 @@ import type {
   PlaygroundChatSummary,
   PlaygroundChatTurn,
   PlaygroundImageAttachment,
-  PlaygroundMessageContentPart,
   ProviderModelItem,
   ReasoningEffort,
 } from '../types';
@@ -37,10 +36,17 @@ interface PlaygroundErrorState {
 
 function extractPlaygroundError(err: unknown, fallback: string): PlaygroundErrorState {
   if (err instanceof ApiError) {
-    const rawCode = err.data?.code ?? err.data?.bifrost_code;
+    const bifrostCode =
+      typeof err.data?.bifrost_code === 'string' && err.data.bifrost_code.trim().length > 0
+        ? err.data.bifrost_code.trim()
+        : null;
+    const fallbackCode =
+      typeof err.data?.code === 'string' && err.data.code.trim().length > 0
+        ? err.data.code.trim()
+        : null;
     return {
       message: err.message || fallback,
-      code: typeof rawCode === 'string' && rawCode.trim().length > 0 ? rawCode.trim() : null,
+      code: bifrostCode ?? fallbackCode,
       status: err.status,
     };
   }
@@ -764,6 +770,7 @@ export const PlaygroundTab: React.FC = () => {
   }
 
   function handleRemovePendingAttachment(index: number) {
+    if (sending || processingImages || processingImagesRef.current) return;
     setPendingAttachments((prev) => prev.filter((_, idx) => idx !== index));
     setAttachmentError(null);
   }
@@ -1128,25 +1135,26 @@ export const PlaygroundTab: React.FC = () => {
 
     const apiMessages: Array<{
       role: 'system' | 'user' | 'assistant';
-      content: string | PlaygroundMessageContentPart[];
+      content: string;
       attachments?: PlaygroundImageAttachment[];
     }> = [];
     if (trimmedSystemPrompt.length > 0) {
       apiMessages.push({ role: 'system', content: trimmedSystemPrompt });
     }
     for (const t of nextHistory) {
-      if (t.role === 'assistant' && t.error && !t.content) continue;
+      const trimmedContent = t.content.trim();
+      const trimmedError = (t.error ?? '').trim();
+      if (
+        t.role === 'assistant' &&
+        (trimmedError.length > 0 || Boolean(t.errorCode)) &&
+        (!trimmedContent || !trimmedError || trimmedContent === trimmedError)
+      ) {
+        continue;
+      }
       if (t.attachments && t.attachments.length > 0) {
-        const parts: PlaygroundMessageContentPart[] = [];
-        if (t.content.length > 0) {
-          parts.push({ type: 'text', text: t.content });
-        }
-        for (const att of t.attachments) {
-          parts.push({ type: 'image_url', image_url: { url: att.dataUrl } });
-        }
         apiMessages.push({
           role: t.role,
-          content: parts,
+          content: t.content,
           attachments: t.attachments,
         });
       } else {
@@ -2185,7 +2193,7 @@ export const PlaygroundTab: React.FC = () => {
                       className="pg-composer-thumb-remove"
                       aria-label={`Quitar imagen ${att.name ?? idx + 1}`}
                       title="Quitar imagen"
-                      disabled={sending}
+                      disabled={sending || processingImages}
                       onClick={() => handleRemovePendingAttachment(idx)}
                     >
                       ×
