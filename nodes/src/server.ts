@@ -43,6 +43,40 @@ export const DEFAULT_TUNNEL_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 export const DEFAULT_MAX_ACTIVE_TUNNELS = 256;
 export type NodeMode = 'tailscale' | 'public_ip';
 
+export type NodeUpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'pulling'
+  | 'installing'
+  | 'building'
+  | 'restarting'
+  | 'error';
+
+export type NodeUpdateStage =
+  | 'preflight'
+  | 'git_fetch'
+  | 'git_reset'
+  | 'npm_ci'
+  | 'npm_build';
+
+export type NodeUpdateErrorCode =
+  | 'repo_not_found'
+  | 'update_in_progress'
+  | 'update_requires_active_token'
+  | 'git_dubious_ownership'
+  | 'permission_denied'
+  | 'git_fetch_failed'
+  | 'git_reset_failed'
+  | 'npm_install_failed'
+  | 'build_failed'
+  | 'update_failed';
+
+const MAX_NODE_ERROR_DETAILS_CHARS = 400;
+const GIT_FETCH_ARGS = ['fetch', '--depth', '1', 'origin', '+refs/heads/main:refs/remotes/origin/main'];
+const GIT_RESET_ARGS = ['reset', '--hard', 'FETCH_HEAD'];
+const NPM_CI_ARGS = ['--prefix', 'nodes', 'ci', '--include=dev', '--ignore-scripts'];
+const NPM_BUILD_ARGS = ['--prefix', 'nodes', 'run', 'build'];
+
 export interface NodeLogger {
   info: (msg: string) => void;
   warn: (msg: string) => void;
@@ -216,20 +250,115 @@ function detectNodeCommit(repoDir: string): string | null {
   return null;
 }
 
-async function defaultRunNodeUpdateCommand(cmd: string, args: string[], cwd: string): Promise<void> {
-  await execFileAsync(cmd, args, { cwd, timeout: 180_000 });
+function sanitizeNodeCommandErrorText(raw: string): string {
+  return raw
+    .replace(/sk-bf-[A-Za-z0-9_-]{6,}/g, 'sk-bf-[REDACTED]')
+    .replace(/bfnode_[A-Za-z0-9_-]{6,}/g, 'bfnode_[REDACTED]')
+    .replace(/bfn_[A-Za-z0-9_-]{6,}/g, 'bfn_[REDACTED]')
+    .replace(/ghp_[A-Za-z0-9]{10,}/g, 'ghp_[REDACTED]')
+    .replace(/github_pat_[A-Za-z0-9_]{10,}/g, 'github_pat_[REDACTED]')
+    .replace(/npm_[A-Za-z0-9]{10,}/g, 'npm_[REDACTED]')
+    .replace(/sk-[A-Za-z0-9_-]{10,}/g, 'sk-[REDACTED]')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [REDACTED]')
+    .replace(/(https?:\/\/)[^@\s/]+@/gi, '$1[REDACTED]@')
+    .replace(
+      /([?&](?:token|access_token|api_key|key|secret|password|auth)=)[^&\s]+/gi,
+      '$1[REDACTED]',
+    )
+    .replace(/\r\n/g, '\n')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
-async function defaultCheckNodeHasUpdates(repoDir: string): Promise<boolean> {
-  await execFileAsync('git', ['fetch', '--depth', '1', 'origin', 'main'], {
-    cwd: repoDir,
-    timeout: 30_000
-  });
-  const [{ stdout: localSha }, { stdout: remoteSha }] = await Promise.all([
-    execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, timeout: 10_000 }),
-    execFileAsync('git', ['rev-parse', 'origin/main'], { cwd: repoDir, timeout: 10_000 })
-  ]);
-  return localSha.trim() !== remoteSha.trim();
+function truncateNodeText(text: string, maxChars = MAX_NODE_ERROR_DETAILS_CHARS): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+function classifyNodeAgentUpdateError(
+  stage: NodeUpdateStage,
+  rawMessage: string
+): { code: NodeUpdateErrorCode; stage: NodeUpdateStage; details: string } {
+  const details = truncateNodeText(sanitizeNodeCommandErrorText(rawMessage), MAX_NODE_ERROR_DETAILS_CHARS);
+
+  if (/dubious ownership/i.test(details)) {
+    return { code: 'git_dubious_ownership', stage, details };
+  }
+  if (/\beacces\b|\beperm\b|permission denied|read-only file system|\berofs\b|access is denied/i.test(details)) {
+    return { code: 'permission_denied', stage, details };
+  }
+  if (/not a git repository|repository\s*\(\.git\)\s*not found/i.test(details)) {
+    return { code: 'repo_not_found', stage, details };
+  }
+
+  switch (stage) {
+    case 'git_fetch':
+      return { code: 'git_fetch_failed', stage, details };
+    case 'git_reset':
+      return { code: 'git_reset_failed', stage, details };
+    case 'npm_ci':
+      return { code: 'npm_install_failed', stage, details };
+    case 'npm_build':
+      return { code: 'build_failed', stage, details };
+    default:
+      return { code: 'update_failed', stage, details };
+  }
+}
+
+async function defaultRunNodeUpdateCommand(cmd: string, args: string[], cwd: string): Promise<void> {
+  try {
+    await execFileAsync(cmd, args, {
+      cwd,
+      timeout: 180_000,
+      maxBuffer: 2 * 1024 * 1024
+    });
+  } catch (err) {
+    const e = err as Error & {
+      stderr?: string | Buffer;
+      stdout?: string | Buffer;
+      killed?: boolean;
+      signal?: string;
+    };
+    const stderrText =
+      typeof e.stderr === 'string'
+        ? e.stderr
+        : Buffer.isBuffer(e.stderr)
+          ? e.stderr.toString('utf8')
+          : '';
+    const stdoutText =
+      typeof e.stdout === 'string'
+        ? e.stdout
+        : Buffer.isBuffer(e.stdout)
+          ? e.stdout.toString('utf8')
+          : '';
+    const rawDetail = stderrText.trim() || stdoutText.trim() || e.message || `${cmd} failed`;
+    const actionLabel = args[0] ? `${cmd} ${args[0]}` : cmd;
+    const prefix = e.killed || e.signal === 'SIGTERM' ? `${actionLabel} timed out` : `${actionLabel} failed`;
+    const combined = sanitizeNodeCommandErrorText(rawDetail ? `${prefix}: ${rawDetail}` : prefix);
+    throw new Error(truncateNodeText(combined, MAX_NODE_ERROR_DETAILS_CHARS));
+  }
+}
+
+async function readGitRevParse(repoDir: string, ref: string): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', ref], {
+      cwd: repoDir,
+      timeout: 10_000,
+      maxBuffer: 256 * 1024
+    });
+    const trimmed = stdout.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  } catch (err) {
+    const e = err as Error & { stderr?: string | Buffer };
+    const stderrText =
+      typeof e.stderr === 'string'
+        ? e.stderr
+        : Buffer.isBuffer(e.stderr)
+          ? e.stderr.toString('utf8')
+          : '';
+    const detail = sanitizeNodeCommandErrorText(stderrText.trim() || e.message || `git rev-parse ${ref} failed`);
+    throw new Error(truncateNodeText(`git rev-parse ${ref} failed: ${detail}`, MAX_NODE_ERROR_DETAILS_CHARS));
+  }
 }
 
 export function createBifrostNodeServer(options: BifrostNodeOptions): BifrostNodeInstance {
@@ -299,7 +428,16 @@ export function createBifrostNodeServer(options: BifrostNodeOptions): BifrostNod
   let activeTunnels = 0;
   let pendingTunnels = 0;
   let updateInFlight = false;
+  let updatePhase: NodeUpdatePhase = 'idle';
+  let updateMessage: string | null = null;
+  let lastUpdateError: string | null = null;
+  let activeUpdateStage: NodeUpdateStage = 'preflight';
   const trackedSockets = new Set<Duplex>();
+
+  const setUpdateState = (phase: NodeUpdatePhase, message: string | null): void => {
+    updatePhase = phase;
+    updateMessage = message ? truncateNodeText(sanitizeNodeCommandErrorText(message), MAX_NODE_ERROR_DETAILS_CHARS) : null;
+  };
 
   server.on('connection', (socket: net.Socket) => {
     trackedSockets.add(socket);
@@ -336,9 +474,15 @@ export function createBifrostNodeServer(options: BifrostNodeOptions): BifrostNod
       sendJson(res, 200, {
         ok: true,
         uptime_sec: uptimeSec,
+        uptimeSec,
         version: NODE_AGENT_VERSION,
         commit: nodeCommit,
-        active_tunnels: activeTunnels
+        mode,
+        active_tunnels: activeTunnels,
+        activeTunnels,
+        updatePhase,
+        updateMessage,
+        ...(lastUpdateError !== null ? { lastUpdateError } : {})
       });
       return;
     }
@@ -398,7 +542,13 @@ export function createBifrostNodeServer(options: BifrostNodeOptions): BifrostNod
         sendJson(
           res,
           401,
-          { ok: false, error: 'update_requires_active_token' },
+          {
+            ok: false,
+            error: 'update_requires_active_token',
+            code: 'update_requires_active_token',
+            stage: 'preflight',
+            details: 'Node update requires the active authentication token.'
+          },
           { 'WWW-Authenticate': 'Bearer realm="bifrost-node"' }
         );
         return;
@@ -407,7 +557,10 @@ export function createBifrostNodeServer(options: BifrostNodeOptions): BifrostNod
       if (updateInFlight) {
         sendJson(res, 409, {
           ok: false,
-          error: 'Node update is already in progress'
+          error: 'Node update is already in progress',
+          code: 'update_in_progress',
+          stage: activeUpdateStage,
+          details: updateMessage ?? 'Node update is already in progress'
         });
         return;
       }
@@ -415,43 +568,125 @@ export function createBifrostNodeServer(options: BifrostNodeOptions): BifrostNod
       if (!fs.existsSync(path.join(resolvedRepoDir, '.git'))) {
         sendJson(res, 409, {
           ok: false,
-          error: 'Node repository (.git) not found for auto-update'
+          error: 'Node repository (.git) not found for auto-update',
+          code: 'repo_not_found',
+          stage: 'preflight',
+          details: 'Node repository (.git) not found for auto-update'
         });
         return;
       }
 
       updateInFlight = true;
       let restarting = false;
-      const runCmd = options.runUpdateCommand ?? defaultRunNodeUpdateCommand;
-      try {
-        const hasUpdates = options.checkHasUpdates
-          ? await options.checkHasUpdates(resolvedRepoDir)
-          : options.runUpdateCommand
-            ? true
-            : await defaultCheckNodeHasUpdates(resolvedRepoDir);
+      activeUpdateStage = 'git_fetch';
+      let previousCommit: string | null = nodeCommit;
+      let newCommit: string | null = null;
 
-        if (!hasUpdates) {
-          sendJson(res, 200, {
-            ok: true,
-            upToDate: true,
-            restarting: false,
-            message: 'Node is already on the latest version.'
-          });
-          return;
+      try {
+        const useDefaultGitFlow = !options.checkHasUpdates && !options.runUpdateCommand;
+
+        if (useDefaultGitFlow) {
+          activeUpdateStage = 'git_fetch';
+          setUpdateState('checking', 'Fetching latest commit from origin/main...');
+          await defaultRunNodeUpdateCommand('git', GIT_FETCH_ARGS, resolvedRepoDir);
+
+          const [localFull, remoteFull] = await Promise.all([
+            readGitRevParse(resolvedRepoDir, 'HEAD'),
+            readGitRevParse(resolvedRepoDir, 'FETCH_HEAD')
+          ]);
+          const localShort = localFull ? localFull.slice(0, 7) : previousCommit;
+          const remoteShort = remoteFull ? remoteFull.slice(0, 7) : null;
+          previousCommit = localShort;
+
+          if (localFull && remoteFull && localFull === remoteFull) {
+            lastUpdateError = null;
+            setUpdateState('idle', null);
+            sendJson(res, 200, {
+              ok: true,
+              upToDate: true,
+              restarting: false,
+              previousCommit,
+              newCommit: previousCommit,
+              message: 'Node is already on the latest version.'
+            });
+            return;
+          }
+
+          activeUpdateStage = 'git_reset';
+          setUpdateState('pulling', 'Applying latest commit (git reset --hard FETCH_HEAD)...');
+          await defaultRunNodeUpdateCommand('git', GIT_RESET_ARGS, resolvedRepoDir);
+
+          activeUpdateStage = 'npm_ci';
+          setUpdateState('installing', 'Installing node agent dependencies...');
+          await defaultRunNodeUpdateCommand('npm', NPM_CI_ARGS, resolvedRepoDir);
+
+          activeUpdateStage = 'npm_build';
+          setUpdateState('building', 'Building node agent...');
+          await defaultRunNodeUpdateCommand('npm', NPM_BUILD_ARGS, resolvedRepoDir);
+
+          newCommit = remoteShort ?? detectNodeCommit(resolvedRepoDir);
+        } else {
+          const runCmd = options.runUpdateCommand ?? defaultRunNodeUpdateCommand;
+          if (options.checkHasUpdates) {
+            activeUpdateStage = 'git_fetch';
+            setUpdateState('checking', 'Checking for remote updates...');
+            const hasUpdates = await options.checkHasUpdates(resolvedRepoDir);
+            if (!hasUpdates) {
+              lastUpdateError = null;
+              setUpdateState('idle', null);
+              sendJson(res, 200, {
+                ok: true,
+                upToDate: true,
+                restarting: false,
+                previousCommit,
+                newCommit: previousCommit,
+                message: 'Node is already on the latest version.'
+              });
+              return;
+            }
+          }
+
+          activeUpdateStage = 'git_fetch';
+          setUpdateState('checking', 'Fetching latest commit from origin/main...');
+          await runCmd('git', GIT_FETCH_ARGS, resolvedRepoDir);
+
+          activeUpdateStage = 'git_reset';
+          setUpdateState('pulling', 'Applying latest commit (git reset --hard FETCH_HEAD)...');
+          await runCmd('git', GIT_RESET_ARGS, resolvedRepoDir);
+
+          activeUpdateStage = 'npm_ci';
+          setUpdateState('installing', 'Installing node agent dependencies...');
+          await runCmd('npm', NPM_CI_ARGS, resolvedRepoDir);
+
+          activeUpdateStage = 'npm_build';
+          setUpdateState('building', 'Building node agent...');
+          await runCmd('npm', NPM_BUILD_ARGS, resolvedRepoDir);
+
+          newCommit = detectNodeCommit(resolvedRepoDir);
         }
 
-        await runCmd('git', ['fetch', '--depth', '1', 'origin', 'main'], resolvedRepoDir);
-        await runCmd('git', ['reset', '--hard', 'origin/main'], resolvedRepoDir);
-        await runCmd('npm', ['--prefix', 'nodes', 'ci', '--include=dev', '--ignore-scripts'], resolvedRepoDir);
-        await runCmd('npm', ['--prefix', 'nodes', 'run', 'build'], resolvedRepoDir);
+        lastUpdateError = null;
+        setUpdateState('restarting', 'Node updated and restarting.');
         restarting = true;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        logger.error(`[bifrost-node] Auto-update failed: ${msg}`);
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const classified = classifyNodeAgentUpdateError(activeUpdateStage, rawMsg);
+        const errorMessage = truncateNodeText(
+          `Node update failed (${classified.stage}): ${classified.details}`,
+          MAX_NODE_ERROR_DETAILS_CHARS
+        );
+        lastUpdateError = classified.details;
+        setUpdateState('error', errorMessage);
+        logger.error(
+          `[bifrost-node] Auto-update failed [${classified.code}/${classified.stage}]: ${classified.details}`
+        );
         if (!res.headersSent && !res.writableEnded) {
           sendJson(res, 500, {
             ok: false,
-            error: `Node update failed: ${msg}`
+            error: errorMessage,
+            code: classified.code,
+            stage: classified.stage,
+            details: classified.details
           });
         }
         return;
@@ -465,6 +700,8 @@ export function createBifrostNodeServer(options: BifrostNodeOptions): BifrostNod
         ok: true,
         upToDate: false,
         restarting: true,
+        previousCommit,
+        newCommit,
         message: 'Node updated and restarting.'
       });
 

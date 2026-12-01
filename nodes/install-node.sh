@@ -301,8 +301,8 @@ SERVICE_SOURCE=""
 if command -v git >/dev/null 2>&1; then
   if [[ -d "${INSTALL_DIR}/.git" ]]; then
     log "Actualizando repositorio del agente en ${INSTALL_DIR}..."
-    git -C "${INSTALL_DIR}" fetch --depth 1 origin main
-    git -C "${INSTALL_DIR}" reset --hard origin/main
+    git -C "${INSTALL_DIR}" fetch --depth 1 origin +refs/heads/main:refs/remotes/origin/main
+    git -C "${INSTALL_DIR}" reset --hard FETCH_HEAD
   else
     log "Clonando repositorio del agente en ${INSTALL_DIR} (habilita auto-update)..."
     rm -rf "${INSTALL_DIR:?}"/* "${INSTALL_DIR:?}"/.[!.]* 2>/dev/null || true

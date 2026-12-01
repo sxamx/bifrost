@@ -1385,4 +1385,89 @@ describe('panel/src/api.ts', () => {
       expect(detail.routeNodeCount).toBe(2);
     });
   });
+
+  describe('Exit Node auto-updater contracts & structured diagnostics (Issue #133)', () => {
+    it('normalizes previousCommit and newCommit on api.updateNode responses', async () => {
+      fetchMock
+        .mockResolvedValueOnce(
+          jsonResponse({
+            ok: true,
+            upToDate: false,
+            restarting: true,
+            message: 'Node updated and restarting.',
+            previousCommit: '1111111',
+            newCommit: '2222222',
+          })
+        )
+        .mockResolvedValueOnce(
+          jsonResponse({
+            ok: true,
+            upToDate: true,
+            restarting: false,
+            message: 'Node is already on the latest version.',
+            previous_commit: '2222222',
+            new_commit: '2222222',
+          })
+        );
+
+      const updated = await api.updateNode('node-eu-1');
+      expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/nodes/node-eu-1/update');
+      expect(fetchMock.mock.calls[0]?.[1]?.method).toBe('POST');
+      expect(updated).toEqual({
+        ok: true,
+        upToDate: false,
+        restarting: true,
+        message: 'Node updated and restarting.',
+        previousCommit: '1111111',
+        newCommit: '2222222',
+      });
+
+      const upToDate = await api.updateNode('node-eu-1');
+      expect(upToDate).toEqual({
+        ok: true,
+        upToDate: true,
+        restarting: false,
+        message: 'Node is already on the latest version.',
+        previousCommit: '2222222',
+        newCommit: '2222222',
+      });
+    });
+
+    it('preserves structured diagnostic metadata on ApiError for legacy_shallow_git_history', async () => {
+      const recoveryCmd =
+        "sudo -u bifrost-node bash -c 'cd /opt/bifrost-node && git fetch --depth 1 origin +refs/heads/main:refs/remotes/origin/main && git reset --hard FETCH_HEAD && npm --prefix nodes ci --include=dev --ignore-scripts && npm --prefix nodes run build' && sudo systemctl restart bifrost-node";
+
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse(
+          {
+            error:
+              'El nodo "eu-west-1" ejecuta una versión antigua del agente incompatible con clones superficiales (--depth 1) y requiere una única actualización manual en el servidor.',
+            code: 'legacy_shallow_git_history',
+            stage: 'git_pull',
+            hint: 'Tras ejecutar este comando una sola vez en el servidor del nodo, todas las actualizaciones futuras volverán a funcionar con 1 clic desde el panel.',
+            recoveryCommand: recoveryCmd,
+            details: 'Command failed: git pull --ff-only fatal: refusing to merge unrelated histories',
+          },
+          502
+        )
+      );
+
+      let caught: unknown;
+      try {
+        await api.updateNode('node-legacy-1');
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(ApiError);
+      const apiErr = caught as ApiError;
+      expect(apiErr.status).toBe(502);
+      expect(apiErr.message).toContain('--depth 1');
+      expect(apiErr.data.code).toBe('legacy_shallow_git_history');
+      expect(apiErr.data.stage).toBe('git_pull');
+      expect(apiErr.data.hint).toContain('1 clic');
+      expect(apiErr.data.recoveryCommand).toBe(recoveryCmd);
+      expect(apiErr.data.details).toContain('unrelated histories');
+    });
+  });
 });

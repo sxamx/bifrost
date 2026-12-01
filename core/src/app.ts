@@ -241,6 +241,7 @@ export interface CreateAppOptions {
   dnsLookup?: DnsLookupFn;
   fetchImpl?: typeof fetch;
   upstreamTls?: UpstreamTlsOptions;
+  nodeUpdateTimeoutMs?: number;
   maxBackupUncompressedBytes?: number;
   apiBodyLimitBytes?: number;
   v1BodyLimitBytes?: number;
@@ -4097,7 +4098,11 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
 
     const nodeId = c.req.param('id');
     try {
-      const result = await triggerNodeUpdate(db, masterKey, nodeId, options.upstreamTls);
+      const updateOptions =
+        options.nodeUpdateTimeoutMs !== undefined
+          ? { timeoutMs: options.nodeUpdateTimeoutMs }
+          : undefined;
+      const result = await triggerNodeUpdate(db, masterKey, nodeId, updateOptions);
       writeSystemLog(
         db,
         'info',
@@ -4105,14 +4110,22 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
         result.upToDate
           ? `Auto-update skipped for node "${nodeId}": already on latest version`
           : `Triggered auto-update for node "${nodeId}"`,
-        { nodeId, upToDate: Boolean(result.upToDate), triggeredBy: user.username },
+        {
+          nodeId,
+          upToDate: Boolean(result.upToDate),
+          previousCommit: result.previousCommit ?? null,
+          newCommit: result.newCommit ?? null,
+          triggeredBy: user.username,
+        },
         nowSeconds(),
       );
       return c.json({
         ok: result.ok,
-        ...(result.upToDate !== undefined ? { upToDate: result.upToDate } : {}),
-        message: result.message,
+        upToDate: Boolean(result.upToDate),
         restarting: result.restarting,
+        message: result.message,
+        previousCommit: result.previousCommit ?? null,
+        newCommit: result.newCommit ?? null,
       });
     } catch (err) {
       if (err instanceof NodeOperationError) {
@@ -4121,10 +4134,26 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
           'error',
           'node',
           `Auto-update failed for node "${nodeId}": ${err.message}`,
-          { nodeId, status: err.status, triggeredBy: user.username },
+          {
+            nodeId,
+            status: err.status,
+            ...(err.code ? { code: err.code } : {}),
+            ...(err.stage ? { stage: err.stage } : {}),
+            triggeredBy: user.username,
+          },
           nowSeconds(),
         );
-        return c.json({ error: err.message }, err.status);
+        return c.json(
+          {
+            error: err.message,
+            ...(err.code ? { code: err.code } : {}),
+            ...(err.stage ? { stage: err.stage } : {}),
+            ...(err.hint ? { hint: err.hint } : {}),
+            ...(err.recoveryCommand ? { recoveryCommand: err.recoveryCommand } : {}),
+            ...(err.details ? { details: err.details } : {}),
+          },
+          err.status,
+        );
       }
       throw err;
     }

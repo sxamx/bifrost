@@ -642,11 +642,39 @@ export interface RotateNodeTokenResult {
   rawToken?: string;
 }
 
+export type NodeUpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'pulling'
+  | 'installing'
+  | 'building'
+  | 'restarting'
+  | 'error';
+
+export interface NodeUpdateResult {
+  ok: boolean;
+  upToDate?: boolean;
+  message: string;
+  restarting: boolean;
+  previousCommit?: string | null;
+  newCommit?: string | null;
+}
+
+export interface NodeUpdateErrorDetails {
+  code?: string;
+  stage?: string | null;
+  hint?: string | null;
+  recoveryCommand?: string | null;
+  details?: string | null;
+}
+
 export interface ExitNodeTestResult {
   ok: boolean;
   status: NodeStatus | string;
   latencyMs: number | null;
   error?: string;
+  updatePhase?: NodeUpdatePhase;
+  updateMessage?: string | null;
 }
 
 /* Phase 2 & Phase 7 — Marketplace & Provider Schemas (HU-06, HU-23) */

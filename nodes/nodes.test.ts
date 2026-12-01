@@ -696,8 +696,8 @@ describe('Bifrost Phase 3 Egress Node Agent (nodes/)', () => {
       assert.deepEqual(
         ranCommands.map((c) => [c.cmd, ...c.args]),
         [
-          ['git', 'fetch', '--depth', '1', 'origin', 'main'],
-          ['git', 'reset', '--hard', 'origin/main'],
+          ['git', 'fetch', '--depth', '1', 'origin', '+refs/heads/main:refs/remotes/origin/main'],
+          ['git', 'reset', '--hard', 'FETCH_HEAD'],
           ['npm', '--prefix', 'nodes', 'ci', '--include=dev', '--ignore-scripts'],
           ['npm', '--prefix', 'nodes', 'run', 'build']
         ]

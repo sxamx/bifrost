@@ -254,10 +254,27 @@ describe('Bifrost Egress Node Resilience (Ola 4)', () => {
         headers: { Authorization: `Bearer ${token}` }
       });
       assert.equal(concurrentRes.status, 409);
+      const concurrentBody = (await concurrentRes.json()) as {
+        ok: boolean;
+        code?: string;
+        stage?: string;
+      };
+      assert.equal(concurrentBody.ok, false);
+      assert.equal(concurrentBody.code, 'update_in_progress');
 
       releaseGate();
       const req1Res = await req1Promise;
       assert.equal(req1Res.status, 500);
+      const req1Body = (await req1Res.json()) as {
+        ok: boolean;
+        code?: string;
+        stage?: string;
+        details?: string;
+      };
+      assert.equal(req1Body.ok, false);
+      assert.equal(req1Body.code, 'git_fetch_failed');
+      assert.equal(req1Body.stage, 'git_fetch');
+      assert.match(req1Body.details ?? '', /simulated transient git failure/);
 
       // Mutex MUST be released after error so a retry succeeds cleanly
       shouldFailFirst = false;
@@ -266,13 +283,18 @@ describe('Bifrost Egress Node Resilience (Ola 4)', () => {
         headers: { Authorization: `Bearer ${token}` }
       });
       assert.equal(retryRes.status, 200);
-      const retryBody = (await retryRes.json()) as { ok: boolean; restarting: boolean };
+      const retryBody = (await retryRes.json()) as {
+        ok: boolean;
+        upToDate: boolean;
+        restarting: boolean;
+      };
       assert.equal(retryBody.ok, true);
+      assert.equal(retryBody.upToDate, false);
       assert.equal(retryBody.restarting, true);
 
       assert.deepEqual(ranCommands.slice(-4), [
-        ['git', 'fetch', '--depth', '1', 'origin', 'main'],
-        ['git', 'reset', '--hard', 'origin/main'],
+        ['git', 'fetch', '--depth', '1', 'origin', '+refs/heads/main:refs/remotes/origin/main'],
+        ['git', 'reset', '--hard', 'FETCH_HEAD'],
         ['npm', '--prefix', 'nodes', 'ci', '--include=dev', '--ignore-scripts'],
         ['npm', '--prefix', 'nodes', 'run', 'build']
       ]);
@@ -453,8 +475,261 @@ describe('Bifrost Egress Node Resilience (Ola 4)', () => {
       installScript.includes('ci --include=dev --ignore-scripts'),
       'install-node.sh must install devDeps with --include=dev --ignore-scripts'
     );
+    assert.ok(
+      installScript.includes('fetch --depth 1 origin +refs/heads/main:refs/remotes/origin/main'),
+      'install-node.sh must fetch explicit refspec +refs/heads/main:refs/remotes/origin/main'
+    );
+    assert.ok(
+      installScript.includes('reset --hard FETCH_HEAD'),
+      'install-node.sh must reset --hard FETCH_HEAD for shallow clone resilience'
+    );
 
-    // Validate bash syntax
-    execFileSync('bash', ['-n', installScriptPath]);
+    // Validate bash syntax (skip only if bash binary is absent on Windows)
+    try {
+      execFileSync('bash', ['-n', installScriptPath]);
+    } catch (err) {
+      if (!(process.platform === 'win32' && (err as NodeJS.ErrnoException)?.code === 'ENOENT')) {
+        throw err;
+      }
+    }
+  });
+
+  it('reports updatePhase transitions in /_bifrost/health and structured error codes/stages on failure (Issue #133)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bifrost-node-phases-'));
+    fs.mkdirSync(path.join(tmpDir, '.git'));
+    const token = 'phase_tracking_token_0123456789abcdef';
+
+    const seenPhasesDuringCommands: string[] = [];
+    let failAtCommandIndex: number | null = null;
+    let failMessage = '';
+    let commandCounter = 0;
+
+    let baseUrl = '';
+    const node = createBifrostNodeServer({
+      mode: 'tailscale',
+      bindHost: '127.0.0.1',
+      port: 0,
+      token,
+      logger: SILENT_LOGGER,
+      repoDir: tmpDir,
+      runUpdateCommand: async () => {
+        const idx = commandCounter++;
+        const hRes = await fetch(`${baseUrl}/_bifrost/health`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        const hBody = (await hRes.json()) as { updatePhase: string; updateMessage: string | null };
+        seenPhasesDuringCommands.push(hBody.updatePhase);
+        if (failAtCommandIndex === idx) {
+          throw new Error(failMessage);
+        }
+      },
+      onUpdateRestart: () => {}
+    });
+
+    const { port } = await node.start();
+    baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      // Initial health reports idle and backward-compatible fields
+      const initialHealthRes = await fetch(`${baseUrl}/_bifrost/health`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      assert.equal(initialHealthRes.status, 200);
+      const initialHealth = (await initialHealthRes.json()) as {
+        ok: boolean;
+        mode: string;
+        uptimeSec: number;
+        uptime_sec: number;
+        activeTunnels: number;
+        active_tunnels: number;
+        updatePhase: string;
+        updateMessage: string | null;
+      };
+      assert.equal(initialHealth.ok, true);
+      assert.equal(initialHealth.mode, 'tailscale');
+      assert.equal(typeof initialHealth.uptimeSec, 'number');
+      assert.equal(initialHealth.uptimeSec, initialHealth.uptime_sec);
+      assert.equal(initialHealth.activeTunnels, initialHealth.active_tunnels);
+      assert.equal(initialHealth.updatePhase, 'idle');
+      assert.equal(initialHealth.updateMessage, null);
+
+      // 1. Dubious ownership during git_fetch -> code git_dubious_ownership, phase becomes error
+      commandCounter = 0;
+      seenPhasesDuringCommands.length = 0;
+      failAtCommandIndex = 0;
+      failMessage = "fatal: detected dubious ownership in repository at '/opt/bifrost-node'";
+      const dubiousRes = await fetch(`${baseUrl}/_bifrost/update`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      assert.equal(dubiousRes.status, 500);
+      const dubiousBody = (await dubiousRes.json()) as {
+        ok: boolean;
+        code: string;
+        stage: string;
+        details: string;
+      };
+      assert.equal(dubiousBody.ok, false);
+      assert.equal(dubiousBody.code, 'git_dubious_ownership');
+      assert.equal(dubiousBody.stage, 'git_fetch');
+      assert.match(dubiousBody.details, /dubious ownership/i);
+
+      const errorHealthRes = await fetch(`${baseUrl}/_bifrost/health`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const errorHealth = (await errorHealthRes.json()) as { updatePhase: string; updateMessage: string | null };
+      assert.equal(errorHealth.updatePhase, 'error');
+      assert.match(errorHealth.updateMessage ?? '', /dubious ownership/i);
+
+      // 2. npm ci failure with secret -> code npm_install_failed, stage npm_ci, redacted details
+      commandCounter = 0;
+      seenPhasesDuringCommands.length = 0;
+      failAtCommandIndex = 2;
+      failMessage = 'npm ERR! 401 Bearer super_secret_token_99999999999 failed';
+      const npmRes = await fetch(`${baseUrl}/_bifrost/update`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      assert.equal(npmRes.status, 500);
+      const npmBody = (await npmRes.json()) as {
+        ok: boolean;
+        code: string;
+        stage: string;
+        details: string;
+      };
+      assert.equal(npmBody.code, 'npm_install_failed');
+      assert.equal(npmBody.stage, 'npm_ci');
+      assert.ok(!npmBody.details.includes('super_secret_token_99999999999'));
+      assert.match(npmBody.details, /\[REDACTED\]/);
+
+      // 3. Full success transitions: checking -> pulling -> installing -> building -> restarting
+      commandCounter = 0;
+      seenPhasesDuringCommands.length = 0;
+      failAtCommandIndex = null;
+      const okRes = await fetch(`${baseUrl}/_bifrost/update`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      assert.equal(okRes.status, 200);
+      const okBody = (await okRes.json()) as {
+        ok: boolean;
+        upToDate: boolean;
+        restarting: boolean;
+        previousCommit: string | null;
+        newCommit: string | null;
+      };
+      assert.equal(okBody.ok, true);
+      assert.equal(okBody.upToDate, false);
+      assert.equal(okBody.restarting, true);
+      assert.ok('previousCommit' in okBody);
+      assert.ok('newCommit' in okBody);
+      assert.deepEqual(seenPhasesDuringCommands, ['checking', 'pulling', 'installing', 'building']);
+
+      const finalHealthRes = await fetch(`${baseUrl}/_bifrost/health`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const finalHealth = (await finalHealthRes.json()) as { updatePhase: string };
+      assert.equal(finalHealth.updatePhase, 'restarting');
+    } finally {
+      await node.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns 409 repo_not_found when .git is absent and runs single shallow fetch on default path when up-to-date', async () => {
+    const token = 'default_git_flow_token_0123456789abcd';
+
+    // 1. Missing .git -> 409 repo_not_found
+    const noGitDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bifrost-node-nogit-'));
+    const noGitNode = createBifrostNodeServer({
+      mode: 'tailscale',
+      bindHost: '127.0.0.1',
+      port: 0,
+      token,
+      logger: SILENT_LOGGER,
+      repoDir: noGitDir
+    });
+    const noGitStarted = await noGitNode.start();
+    try {
+      const res = await fetch(`http://127.0.0.1:${noGitStarted.port}/_bifrost/update`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      assert.equal(res.status, 409);
+      const body = (await res.json()) as { ok: boolean; code: string; stage: string };
+      assert.equal(body.ok, false);
+      assert.equal(body.code, 'repo_not_found');
+      assert.equal(body.stage, 'preflight');
+    } finally {
+      await noGitNode.stop();
+      fs.rmSync(noGitDir, { recursive: true, force: true });
+    }
+
+    // 2. Real offline bare git repo + shallow clone (--depth 1) exercising default single-fetch flow
+    const workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bifrost-node-realgit-'));
+    const bareDir = path.join(workspaceDir, 'origin.git');
+    const seedDir = path.join(workspaceDir, 'seed');
+    const cloneDir = path.join(workspaceDir, 'clone');
+    try {
+      execFileSync('git', ['init', '--bare', '--initial-branch=main', bareDir], { stdio: 'ignore' });
+      execFileSync('git', ['init', '--initial-branch=main', seedDir], { stdio: 'ignore' });
+      execFileSync('git', ['-C', seedDir, 'config', 'user.name', 'Test'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', seedDir, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore' });
+      fs.writeFileSync(path.join(seedDir, 'README.md'), 'bifrost node test\n', 'utf8');
+      execFileSync('git', ['-C', seedDir, 'add', 'README.md'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', seedDir, 'commit', '-m', 'init'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', seedDir, 'remote', 'add', 'origin', bareDir], { stdio: 'ignore' });
+      execFileSync('git', ['-C', seedDir, 'push', '-u', 'origin', 'main'], { stdio: 'ignore' });
+
+      const expectedSha = execFileSync('git', ['-C', seedDir, 'rev-parse', 'HEAD'], {
+        encoding: 'utf8'
+      }).trim().slice(0, 7);
+
+      // Shallow clone via file:// URL (100% offline)
+      execFileSync('git', ['clone', '--depth', '1', `file://${bareDir.replace(/\\/g, '/')}`, cloneDir], {
+        stdio: 'ignore'
+      });
+
+      const realNode = createBifrostNodeServer({
+        mode: 'tailscale',
+        bindHost: '127.0.0.1',
+        port: 0,
+        token,
+        logger: SILENT_LOGGER,
+        repoDir: cloneDir
+      });
+      const realStarted = await realNode.start();
+      try {
+        const updateRes = await fetch(`http://127.0.0.1:${realStarted.port}/_bifrost/update`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        assert.equal(updateRes.status, 200);
+        const updateBody = (await updateRes.json()) as {
+          ok: boolean;
+          upToDate: boolean;
+          restarting: boolean;
+          previousCommit: string | null;
+          newCommit: string | null;
+          message: string;
+        };
+        assert.equal(updateBody.ok, true);
+        assert.equal(updateBody.upToDate, true);
+        assert.equal(updateBody.restarting, false);
+        assert.equal(updateBody.previousCommit, expectedSha);
+        assert.equal(updateBody.newCommit, expectedSha);
+        assert.equal(updateBody.message, 'Node is already on the latest version.');
+
+        const healthRes = await fetch(`http://127.0.0.1:${realStarted.port}/_bifrost/health`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        const healthBody = (await healthRes.json()) as { updatePhase: string; updateMessage: string | null };
+        assert.equal(healthBody.updatePhase, 'idle');
+        assert.equal(healthBody.updateMessage, null);
+      } finally {
+        await realNode.stop();
+      }
+    } finally {
+      fs.rmSync(workspaceDir, { recursive: true, force: true });
+    }
   });
 });
