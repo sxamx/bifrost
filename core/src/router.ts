@@ -10,6 +10,14 @@ import {
   fetchViaExitNode,
 } from './nodes.js';
 import {
+  type RoutingErrorCategory,
+  type RoutingFlowNode,
+  extractVirtualRouteSlug,
+  formatVirtualRouteModelId,
+  getEnabledRoutingFlowBySlug,
+  selectNextRoutingEdge,
+} from './routing-flows.js';
+import {
   type ProviderManifest,
   buildProviderAuthHeaders,
   mergeHeadersCaseInsensitive,
@@ -830,6 +838,30 @@ interface SseClientErrorInfo {
 }
 
 const NON_RETRYABLE_SSE_CLIENT_STATUSES = new Set<number>([400, 404, 413, 415, 422]);
+
+function isInlineSseRateLimitError(rawError: unknown): boolean {
+  if (!rawError || typeof rawError !== 'object' || Array.isArray(rawError)) {
+    return false;
+  }
+  const errObj = rawError as Record<string, unknown>;
+  const parseNumericStatus = (val: unknown): number | null => {
+    if (typeof val === 'number' && Number.isInteger(val)) return val;
+    if (typeof val === 'string' && /^\d{3}$/.test(val.trim())) return Number(val.trim());
+    return null;
+  };
+  const numericStatus = parseNumericStatus(errObj.status) ?? parseNumericStatus(errObj.code);
+  if (numericStatus === 429) return true;
+  const rawType = typeof errObj.type === 'string' ? errObj.type.trim().toLowerCase() : '';
+  const rawCodeStr = typeof errObj.code === 'string' ? errObj.code.trim().toLowerCase() : '';
+  const rawBifrostCode =
+    typeof errObj.bifrost_code === 'string' ? errObj.bifrost_code.trim().toLowerCase() : '';
+  return (
+    rawType === 'rate_limit_error' ||
+    rawCodeStr.includes('rate_limit') ||
+    rawCodeStr.includes('insufficient_quota') ||
+    rawBifrostCode === 'upstream_rate_limited'
+  );
+}
 
 function classifyNonRetryableSseClientError(
   rawError: unknown,
@@ -2682,6 +2714,7 @@ export async function executeChatCompletions(options: {
               let sawDone = false;
               let sawFinishReason = false;
               let streamFailureReason: string | null = null;
+              let streamFailureIsRateLimit = false;
               let nonRetryableClientError: SseClientErrorInfo | null = null;
 
               // Per-connection usage counters (DEEP-08): cumulative usage chunks use Math.max
@@ -2735,6 +2768,9 @@ export async function executeChatCompletions(options: {
                   if (clientErr) {
                     nonRetryableClientError = clientErr;
                   } else {
+                    if (isInlineSseRateLimitError(parsed.error)) {
+                      streamFailureIsRateLimit = true;
+                    }
                     streamFailureReason = redactWithRawSecret(
                       JSON.stringify(parsed.error),
                       currentRawSecret,
@@ -3245,7 +3281,7 @@ export async function executeChatCompletions(options: {
               safeMarkKeyFailure(
                 db,
                 currentKey.id,
-                null,
+                streamFailureIsRateLimit ? 429 : null,
                 dropReason,
                 null,
                 dropSec,
@@ -3397,15 +3433,26 @@ export async function executeChatCompletions(options: {
                 createdAt: errSec,
               });
 
-              const errFrame = {
-                error: {
-                  message: hasPartialToolCalls
-                    ? 'Upstream stream interrupted during tool call emission.'
-                    : 'Upstream stream interrupted and no backup key is available.',
-                  type: 'server_error',
-                  code: 'stream_interrupted',
-                },
-              };
+              const errFrame =
+                streamFailureIsRateLimit && !hasPartialToolCalls
+                  ? {
+                      error: {
+                        message:
+                          'Upstream provider rate limited the stream and no backup key is available.',
+                        type: 'rate_limit_error',
+                        code: 'upstream_rate_limited',
+                        bifrost_code: 'upstream_rate_limited',
+                      },
+                    }
+                  : {
+                      error: {
+                        message: hasPartialToolCalls
+                          ? 'Upstream stream interrupted during tool call emission.'
+                          : 'Upstream stream interrupted and no backup key is available.',
+                        type: 'server_error',
+                        code: 'stream_interrupted',
+                      },
+                    };
               safeEnqueue(encoder.encode(`data: ${JSON.stringify(errFrame)}\n\n`));
               safeEnqueue(encoder.encode('data: [DONE]\n\n'));
               break;
@@ -3971,4 +4018,913 @@ export async function executeEmbeddings(options: {
   } finally {
     releaseQuotaReservation();
   }
+}
+
+// ============================================================================
+// Conditional Routing Flows Execution Engine (Issue #129 — virtual `route/<slug>`)
+// ============================================================================
+
+export interface RouteTraceEntry {
+  hop: number;
+  nodeId: string;
+  modelFullId: string;
+  errorCategory: RoutingErrorCategory;
+  status: number;
+}
+
+export interface ClassifiedRouteHopError {
+  stopImmediately: boolean;
+  stopReason?: 'user_quota_exceeded' | 'client_aborted';
+  category: RoutingErrorCategory;
+}
+
+export function classifyRouteHopError(
+  status: number,
+  parsedErrorObj: Record<string, unknown> | null,
+  safeMessage: string,
+): ClassifiedRouteHopError {
+  const errObj =
+    parsedErrorObj?.error &&
+    typeof parsedErrorObj.error === 'object' &&
+    !Array.isArray(parsedErrorObj.error)
+      ? (parsedErrorObj.error as Record<string, unknown>)
+      : (parsedErrorObj ?? {});
+
+  const rawCode =
+    typeof errObj.code === 'string'
+      ? errObj.code.trim().toLowerCase()
+      : typeof errObj.code === 'number' && Number.isFinite(errObj.code)
+        ? String(errObj.code)
+        : '';
+  const bifrostCode =
+    typeof errObj.bifrost_code === 'string' ? errObj.bifrost_code.trim().toLowerCase() : '';
+  const rawType = typeof errObj.type === 'string' ? errObj.type.trim().toLowerCase() : '';
+  const msg =
+    typeof errObj.message === 'string' && errObj.message.trim().length > 0
+      ? errObj.message.trim()
+      : safeMessage;
+
+  if (status === 499 || rawCode === 'client_aborted') {
+    return {
+      stopImmediately: true,
+      stopReason: 'client_aborted',
+      category: 'other_error',
+    };
+  }
+
+  // Critical security invariant: NEVER bypass a user's own Bifrost daily token quota via route failover
+  if (
+    rawType === 'quota_exceeded' ||
+    rawCode === 'daily_quota_exceeded' ||
+    rawCode === 'user_quota_exceeded' ||
+    rawCode === 'quota_exceeded' ||
+    bifrostCode === 'daily_quota_exceeded' ||
+    bifrostCode === 'user_quota_exceeded' ||
+    bifrostCode === 'quota_exceeded'
+  ) {
+    return {
+      stopImmediately: true,
+      stopReason: 'user_quota_exceeded',
+      category: 'rate_limit',
+    };
+  }
+
+  if (
+    rawCode === 'modality_not_supported' ||
+    bifrostCode === 'modality_not_supported' ||
+    isModalityUnsupportedError(msg, rawCode || null)
+  ) {
+    return {
+      stopImmediately: false,
+      category: 'modality_not_supported',
+    };
+  }
+
+  if (
+    status === 429 ||
+    rawCode === '429' ||
+    rawCode === 'rate_limit_exceeded' ||
+    rawCode === 'upstream_rate_limited' ||
+    bifrostCode === 'upstream_rate_limited' ||
+    rawType === 'rate_limit_error' ||
+    rawCode.includes('rate_limit')
+  ) {
+    return {
+      stopImmediately: false,
+      category: 'rate_limit',
+    };
+  }
+
+  return {
+    stopImmediately: false,
+    category: 'other_error',
+  };
+}
+
+const MAX_SSE_PEEK_BYTES = 1_048_576;
+
+type SsePeekOutcome =
+  | {
+      kind: 'committed';
+      bufferedChunks: Uint8Array[];
+      reader: ReadableStreamDefaultReader<Uint8Array>;
+    }
+  | {
+      kind: 'inline_error';
+      errorObj: Record<string, unknown>;
+      message: string;
+      status: number;
+    }
+  | {
+      kind: 'empty';
+      message: string;
+    }
+  | {
+      kind: 'aborted';
+    };
+
+function hasSubstantiveSseToken(parsed: Record<string, unknown>): boolean {
+  if (!Array.isArray(parsed.choices)) return false;
+  for (const rawChoice of parsed.choices) {
+    if (!rawChoice || typeof rawChoice !== 'object' || Array.isArray(rawChoice)) continue;
+    const choice = rawChoice as Record<string, unknown>;
+    if (
+      choice.finish_reason !== null &&
+      choice.finish_reason !== undefined &&
+      choice.finish_reason !== ''
+    ) {
+      return true;
+    }
+    if (choice.delta && typeof choice.delta === 'object' && !Array.isArray(choice.delta)) {
+      const delta = choice.delta as Record<string, unknown>;
+      if (typeof delta.content === 'string' && delta.content.length > 0) {
+        return true;
+      }
+      if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
+        return true;
+      }
+      if (typeof delta.reasoning === 'string' && delta.reasoning.length > 0) {
+        return true;
+      }
+      if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function resolveInlineSseErrorStatus(errObj: Record<string, unknown>, message: string): number {
+  const parseHttpStatus = (val: unknown): number | null => {
+    if (typeof val === 'number' && Number.isInteger(val) && val >= 400 && val <= 599) return val;
+    if (typeof val === 'string' && /^[45]\d{2}$/.test(val.trim())) return Number(val.trim());
+    return null;
+  };
+  const explicit = parseHttpStatus(errObj.status) ?? parseHttpStatus(errObj.code);
+  if (explicit !== null) return explicit;
+  if (isInlineSseRateLimitError(errObj)) return 429;
+  const bifrostCode =
+    typeof errObj.bifrost_code === 'string' ? errObj.bifrost_code.trim().toLowerCase() : '';
+  const rawCode = typeof errObj.code === 'string' ? errObj.code.trim().toLowerCase() : '';
+  if (
+    bifrostCode === 'modality_not_supported' ||
+    rawCode === 'modality_not_supported' ||
+    isModalityUnsupportedError(message, rawCode || null)
+  ) {
+    return 400;
+  }
+  return 502;
+}
+
+async function peekSseStreamBeforeFirstToken(
+  body: ReadableStream<Uint8Array>,
+  signal?: AbortSignal,
+): Promise<SsePeekOutcome> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  const bufferedChunks: Uint8Array[] = [];
+  let bufferedBytes = 0;
+  let lineBuffer = '';
+  let eventDataLines: string[] = [];
+  const peekState: {
+    decision: 'continue' | 'committed' | 'inline_error' | 'done';
+    inlineErrorObj: Record<string, unknown> | null;
+    inlineErrorMsg: string;
+    inlineErrorStatus: number;
+  } = {
+    decision: 'continue',
+    inlineErrorObj: null,
+    inlineErrorMsg: 'Upstream stream returned an error.',
+    inlineErrorStatus: 502,
+  };
+
+  const cancelAndRelease = async (): Promise<void> => {
+    try {
+      await reader.cancel();
+    } catch {
+      // Ignore reader cancel errors
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore releaseLock errors
+    }
+  };
+
+  const onAbort = () => {
+    void reader.cancel().catch(() => {
+      // Ignore cancel errors on abort
+    });
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      await cancelAndRelease();
+      return { kind: 'aborted' };
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  const processEventPayload = (payload: string): void => {
+    if (peekState.decision !== 'continue') return;
+    const trimmed = payload.trim();
+    if (!trimmed) return;
+    if (trimmed === '[DONE]') {
+      peekState.decision = 'done';
+      return;
+    }
+
+    let parsed: Record<string, unknown>;
+    try {
+      const candidate = JSON.parse(trimmed) as unknown;
+      if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+        return;
+      }
+      parsed = candidate as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    if (parsed.error) {
+      const errObj =
+        typeof parsed.error === 'object' && !Array.isArray(parsed.error)
+          ? (parsed.error as Record<string, unknown>)
+          : { message: String(parsed.error) };
+      const rawMsg =
+        typeof errObj.message === 'string' && errObj.message.trim().length > 0
+          ? errObj.message.trim()
+          : 'Upstream stream returned an error.';
+      peekState.inlineErrorMsg = scrubSecretsFromText(rawMsg).slice(0, 500);
+      peekState.inlineErrorObj = errObj;
+      peekState.inlineErrorStatus = resolveInlineSseErrorStatus(errObj, peekState.inlineErrorMsg);
+      peekState.decision = 'inline_error';
+      return;
+    }
+
+    if (hasSubstantiveSseToken(parsed)) {
+      peekState.decision = 'committed';
+    }
+  };
+
+  const flushEventData = (): void => {
+    if (eventDataLines.length === 0) return;
+    const payload = eventDataLines.join('\n');
+    eventDataLines = [];
+    processEventPayload(payload);
+  };
+
+  const processRawLine = (rawLine: string): void => {
+    if (peekState.decision !== 'continue') return;
+    if (rawLine === '') {
+      flushEventData();
+      return;
+    }
+    if (rawLine.startsWith(':') || !rawLine.startsWith('data:')) {
+      return;
+    }
+    const dataPart = rawLine.slice(5).replace(/^ /, '');
+    if (eventDataLines.length > 0) {
+      const buffered = eventDataLines.join('\n').trim();
+      if (buffered === '[DONE]' || isValidJsonText(buffered)) {
+        flushEventData();
+        if (peekState.decision !== 'continue') return;
+      }
+    }
+    eventDataLines.push(dataPart);
+    if (eventDataLines.length === 1 && dataPart.trim() === '[DONE]') {
+      flushEventData();
+    }
+  };
+
+  try {
+    while (peekState.decision === 'continue') {
+      if (signal?.aborted) {
+        await cancelAndRelease();
+        return { kind: 'aborted' };
+      }
+      const { value, done } = await reader.read();
+      if (done) {
+        lineBuffer += decoder.decode();
+        if (lineBuffer.trim().length > 0) {
+          for (const remLine of lineBuffer.split('\n')) {
+            processRawLine(remLine.replace(/\r$/, ''));
+            if (peekState.decision !== 'continue') break;
+          }
+        }
+        flushEventData();
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        bufferedBytes += value.byteLength;
+        if (bufferedBytes > MAX_SSE_PEEK_BYTES) {
+          await cancelAndRelease();
+          return {
+            kind: 'empty',
+            message: 'Upstream SSE stream exceeded pre-token buffer limit.',
+          };
+        }
+        bufferedChunks.push(value);
+        lineBuffer += decoder.decode(value, { stream: true });
+        let newlineIdx: number;
+        while ((newlineIdx = lineBuffer.indexOf('\n')) !== -1) {
+          const rawLine = lineBuffer.slice(0, newlineIdx).replace(/\r$/, '');
+          lineBuffer = lineBuffer.slice(newlineIdx + 1);
+          processRawLine(rawLine);
+          if (peekState.decision !== 'continue') break;
+        }
+      }
+    }
+  } catch (err) {
+    if (signal) {
+      signal.removeEventListener('abort', onAbort);
+    }
+    await cancelAndRelease();
+    if (signal?.aborted) {
+      return { kind: 'aborted' };
+    }
+    const safeMsg = scrubSecretsFromText(
+      err instanceof Error ? err.message : 'Upstream stream failed before first token.',
+    ).slice(0, 300);
+    return { kind: 'empty', message: safeMsg };
+  }
+
+  if (signal) {
+    signal.removeEventListener('abort', onAbort);
+  }
+
+  if (signal?.aborted) {
+    await cancelAndRelease();
+    return { kind: 'aborted' };
+  }
+
+  if (peekState.decision === 'committed') {
+    return { kind: 'committed', bufferedChunks, reader };
+  }
+
+  await cancelAndRelease();
+
+  if (peekState.decision === 'inline_error' && peekState.inlineErrorObj) {
+    return {
+      kind: 'inline_error',
+      errorObj: peekState.inlineErrorObj,
+      message: peekState.inlineErrorMsg,
+      status: peekState.inlineErrorStatus,
+    };
+  }
+
+  return {
+    kind: 'empty',
+    message: 'Upstream stream closed prematurely without emitting any tokens.',
+  };
+}
+
+function buildCommittedSseResponse(
+  sourceHeaders: Headers,
+  bufferedChunks: Uint8Array[],
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  routeSlug: string,
+  resolvedModelFullId: string,
+  hops: number,
+  signal?: AbortSignal,
+): Response {
+  let readerClosed = false;
+  const closeReader = () => {
+    if (readerClosed) return;
+    readerClosed = true;
+    if (signal) {
+      signal.removeEventListener('abort', onAbort);
+    }
+    void reader.cancel().catch(() => {
+      // Ignore cancel errors
+    });
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore releaseLock errors
+    }
+  };
+
+  const onAbort = () => {
+    closeReader();
+  };
+  if (signal) {
+    if (signal.aborted) {
+      closeReader();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+
+  let bufferedIdx = 0;
+  const forwardedStream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (bufferedIdx < bufferedChunks.length) {
+        controller.enqueue(bufferedChunks[bufferedIdx++]!);
+        return;
+      }
+      if (readerClosed) {
+        controller.close();
+        return;
+      }
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          readerClosed = true;
+          if (signal) {
+            signal.removeEventListener('abort', onAbort);
+          }
+          try {
+            reader.releaseLock();
+          } catch {
+            // Ignore releaseLock errors
+          }
+          controller.close();
+          return;
+        }
+        controller.enqueue(value);
+      } catch (err) {
+        closeReader();
+        controller.error(err);
+      }
+    },
+    cancel() {
+      closeReader();
+    },
+  });
+
+  const headers = new Headers(sourceHeaders);
+  headers.set('X-Bifrost-Route', routeSlug);
+  headers.set('X-Bifrost-Resolved-Model', resolvedModelFullId);
+  headers.set('X-Bifrost-Route-Hops', String(hops));
+
+  return new Response(forwardedStream, { status: 200, headers });
+}
+
+function buildTerminalRouteErrorResponse(
+  lastStatus: number,
+  lastParsedObj: Record<string, unknown> | null,
+  lastMessage: string,
+  lastRetryAfter: string | null,
+  routeSlug: string,
+  hops: number,
+  routeTrace: RouteTraceEntry[],
+): Response {
+  const errObj =
+    lastParsedObj?.error &&
+    typeof lastParsedObj.error === 'object' &&
+    !Array.isArray(lastParsedObj.error)
+      ? (lastParsedObj.error as Record<string, unknown>)
+      : (lastParsedObj ?? {});
+
+  const safeMessage = scrubSecretsFromText(
+    typeof errObj.message === 'string' && errObj.message.trim().length > 0
+      ? errObj.message.trim()
+      : lastMessage,
+  ).slice(0, 500);
+  const safeType =
+    typeof errObj.type === 'string' && errObj.type.trim().length > 0
+      ? errObj.type.trim()
+      : lastStatus === 429
+        ? 'rate_limit_error'
+        : lastStatus >= 500
+          ? 'service_unavailable'
+          : 'invalid_request_error';
+  const safeCode =
+    typeof errObj.code === 'string' || typeof errObj.code === 'number'
+      ? errObj.code
+      : 'route_execution_failed';
+
+  const errorPayload: Record<string, unknown> = {
+    message: safeMessage,
+    type: safeType,
+    param: errObj.param ?? null,
+    code: safeCode,
+    route_trace: routeTrace,
+  };
+  if (typeof errObj.bifrost_code === 'string' && errObj.bifrost_code.trim().length > 0) {
+    errorPayload.bifrost_code = errObj.bifrost_code.trim();
+  }
+  if (typeof errObj.reset_at === 'string' && errObj.reset_at.trim().length > 0) {
+    errorPayload.reset_at = errObj.reset_at.trim();
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'X-Bifrost-Route': routeSlug,
+    'X-Bifrost-Route-Hops': String(hops),
+  };
+  if (lastRetryAfter) {
+    headers['Retry-After'] = lastRetryAfter;
+  }
+
+  return new Response(
+    JSON.stringify({
+      error: errorPayload,
+      route_trace: routeTrace,
+    }),
+    {
+      status: lastStatus,
+      headers,
+    },
+  );
+}
+
+export interface ExecuteRoutedChatCompletionsOptions {
+  db: DatabaseSync;
+  masterKey: Buffer;
+  registry: DrainingRegistry;
+  fetchImpl: typeof fetch;
+  allowLocalhost?: boolean;
+  dnsLookup?: DnsLookupFn;
+  upstreamTls?: UpstreamTlsOptions;
+  now: () => number;
+  userId: string;
+  userRole: 'admin' | 'guest';
+  internalApiKeyId?: string | null;
+  requestedModel: string;
+  requestBody: Record<string, unknown>;
+  signal?: AbortSignal;
+  headersTimeoutMs?: number;
+  requestTimeoutMs?: number;
+  streamIdleTimeoutMs?: number;
+  isGuestModelAllowed?: (userId: string, modelFullId: string, providerId?: string) => boolean;
+  isProviderOrAllKeysDraining?: (providerId: string) => boolean;
+}
+
+export async function executeRoutedChatCompletions(
+  options: ExecuteRoutedChatCompletionsOptions,
+): Promise<Response> {
+  const {
+    db,
+    masterKey,
+    registry,
+    fetchImpl,
+    allowLocalhost,
+    dnsLookup,
+    upstreamTls,
+    now,
+    userId,
+    userRole,
+    internalApiKeyId = null,
+    requestedModel,
+    requestBody,
+    signal,
+    headersTimeoutMs,
+    requestTimeoutMs,
+    streamIdleTimeoutMs,
+    isGuestModelAllowed,
+    isProviderOrAllKeysDraining,
+  } = options;
+
+  const slug = extractVirtualRouteSlug(requestedModel);
+  const canonicalVirtualId = slug ? formatVirtualRouteModelId(slug) : requestedModel.trim();
+
+  if (
+    userRole === 'guest' &&
+    isGuestModelAllowed &&
+    !isGuestModelAllowed(userId, canonicalVirtualId, 'route')
+  ) {
+    return openAiErrorJson(
+      `Access to model "${canonicalVirtualId}" is not allowed for this account.`,
+      'permission_error',
+      'model_access_denied',
+      403,
+    );
+  }
+
+  const flow = slug ? getEnabledRoutingFlowBySlug(db, slug) : null;
+  if (!flow) {
+    return openAiErrorJson(
+      `No active routing flow is configured for "${requestedModel}".`,
+      'invalid_request_error',
+      'model_not_found',
+      404,
+    );
+  }
+
+  // Enforce server-side UTC daily token quota before entering the routing graph
+  const initialQuotaCheck = checkUserDailyQuotaUtc(db, userId, now());
+  if (initialQuotaCheck.exceeded) {
+    const quotaHeaders = new Headers(initialQuotaCheck.response.headers);
+    quotaHeaders.set('X-Bifrost-Route', flow.slug);
+    quotaHeaders.set('X-Bifrost-Route-Hops', '0');
+    return new Response(initialQuotaCheck.response.body, {
+      status: initialQuotaCheck.response.status,
+      headers: quotaHeaders,
+    });
+  }
+
+  const nodesById = new Map<string, RoutingFlowNode>();
+  for (const node of flow.graph.nodes) {
+    nodesById.set(node.id, node);
+  }
+
+  const visitedNodeIds = new Set<string>();
+  const routeTrace: RouteTraceEntry[] = [];
+  let currentNodeId: string | null = flow.entryNodeId;
+  let hops = 0;
+
+  let lastStatus = 502;
+  let lastParsedObj: Record<string, unknown> | null = null;
+  let lastMessage = `Routing flow "${flow.slug}" failed to resolve any model.`;
+  let lastRetryAfter: string | null = null;
+
+  const isStream = requestBody.stream === true;
+
+  while (currentNodeId !== null && hops < flow.maxHops) {
+    const node = nodesById.get(currentNodeId);
+    if (!node) break;
+
+    hops += 1;
+    visitedNodeIds.add(node.id);
+
+    const modelRow = db
+      .prepare(
+        `SELECT m.full_id, m.model_id, m.provider_id, m.disabled_by_admin
+         FROM models m
+         JOIN providers p ON p.id = m.provider_id
+         WHERE m.full_id = ? AND m.active = 1 AND p.enabled = 1`,
+      )
+      .get(node.modelFullId) as
+      | { full_id: string; model_id: string; provider_id: string; disabled_by_admin: number }
+      | undefined;
+
+    let hopRes: Response;
+    if (
+      !modelRow ||
+      Number(modelRow.disabled_by_admin ?? 0) === 1 ||
+      (isProviderOrAllKeysDraining?.(modelRow.provider_id) ?? false)
+    ) {
+      hopRes = openAiErrorJson(
+        `Model "${node.modelFullId}" in route "${flow.slug}" is not active or is disabled by admin.`,
+        'invalid_request_error',
+        'model_not_found',
+        404,
+      );
+    } else {
+      const providerRow = db
+        .prepare(`SELECT * FROM providers WHERE id = ? AND enabled = 1`)
+        .get(modelRow.provider_id) as Record<string, unknown> | undefined;
+
+      if (!providerRow) {
+        hopRes = openAiErrorJson(
+          `Provider "${modelRow.provider_id}" is not enabled.`,
+          'service_unavailable',
+          'provider_unavailable',
+          503,
+        );
+      } else {
+        hopRes = await executeChatCompletions({
+          db,
+          masterKey,
+          registry,
+          fetchImpl,
+          allowLocalhost,
+          dnsLookup,
+          upstreamTls,
+          now,
+          userId,
+          internalApiKeyId,
+          modelFullId: modelRow.full_id,
+          modelId: modelRow.model_id,
+          providerRow,
+          requestBody: {
+            ...requestBody,
+            model: modelRow.full_id,
+          },
+          signal,
+          headersTimeoutMs,
+          requestTimeoutMs,
+          streamIdleTimeoutMs,
+        });
+      }
+    }
+
+    // Success path
+    if (hopRes.ok) {
+      const contentType = (hopRes.headers.get('content-type') ?? '').toLowerCase();
+      if (isStream && contentType.includes('text/event-stream') && hopRes.body) {
+        const peek = await peekSseStreamBeforeFirstToken(hopRes.body, signal);
+        if (peek.kind === 'committed') {
+          return buildCommittedSseResponse(
+            hopRes.headers,
+            peek.bufferedChunks,
+            peek.reader,
+            flow.slug,
+            node.modelFullId,
+            hops,
+            signal,
+          );
+        }
+        if (peek.kind === 'aborted') {
+          return openAiErrorJson(
+            'Client closed the request before stream emitted first token.',
+            'invalid_request_error',
+            'client_aborted',
+            499,
+          );
+        }
+
+        const inlineParsed: Record<string, unknown> =
+          peek.kind === 'inline_error'
+            ? { error: peek.errorObj }
+            : {
+                error: {
+                  message: peek.message,
+                  type: 'server_error',
+                  code: 'empty_upstream_stream',
+                },
+              };
+        const inlineStatus = peek.kind === 'inline_error' ? peek.status : 502;
+        const classified = classifyRouteHopError(inlineStatus, inlineParsed, peek.message);
+
+        lastStatus = inlineStatus;
+        lastParsedObj = inlineParsed;
+        lastMessage = peek.message;
+        lastRetryAfter = null;
+
+        if (classified.stopImmediately) {
+          return buildTerminalRouteErrorResponse(
+            inlineStatus,
+            inlineParsed,
+            peek.message,
+            null,
+            flow.slug,
+            hops,
+            [
+              ...routeTrace,
+              {
+                hop: hops,
+                nodeId: node.id,
+                modelFullId: node.modelFullId,
+                errorCategory: classified.category,
+                status: inlineStatus,
+              },
+            ],
+          );
+        }
+
+        routeTrace.push({
+          hop: hops,
+          nodeId: node.id,
+          modelFullId: node.modelFullId,
+          errorCategory: classified.category,
+          status: inlineStatus,
+        });
+
+        const nextEdge =
+          hops < flow.maxHops
+            ? selectNextRoutingEdge(flow.graph, node.id, classified.category, visitedNodeIds)
+            : null;
+        if (!nextEdge) {
+          break;
+        }
+
+        const nextNode = nodesById.get(nextEdge.targetNodeId);
+        safeWriteSystemLog(
+          db,
+          'warn',
+          'failover',
+          `Route "${flow.slug}" hop ${hops} (${node.modelFullId}) failed pre-token SSE with ${classified.category}; transitioning to "${nextNode?.modelFullId ?? nextEdge.targetNodeId}" via ${nextEdge.condition}`,
+          {
+            routeSlug: flow.slug,
+            hop: hops,
+            fromNodeId: node.id,
+            fromModelFullId: node.modelFullId,
+            toNodeId: nextEdge.targetNodeId,
+            toModelFullId: nextNode?.modelFullId ?? null,
+            errorCategory: classified.category,
+            matchedEdgeId: nextEdge.id,
+            matchedCondition: nextEdge.condition,
+          },
+          Math.floor(now() / 1000),
+        );
+
+        currentNodeId = nextEdge.targetNodeId;
+        continue;
+      }
+
+      const headers = new Headers(hopRes.headers);
+      headers.set('X-Bifrost-Route', flow.slug);
+      headers.set('X-Bifrost-Resolved-Model', node.modelFullId);
+      headers.set('X-Bifrost-Route-Hops', String(hops));
+      return new Response(hopRes.body, {
+        status: hopRes.status,
+        headers,
+      });
+    }
+
+    // Error path (!hopRes.ok)
+    const retryAfter = hopRes.headers.get('retry-after');
+    let parsedObj: Record<string, unknown> | null = null;
+    let rawText = '';
+    try {
+      rawText = await hopRes.text();
+      if (rawText.trim().length > 0) {
+        const parsed = JSON.parse(rawText) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          parsedObj = parsed as Record<string, unknown>;
+        }
+      }
+    } catch {
+      parsedObj = null;
+    }
+
+    const safeMsg = scrubSecretsFromText(
+      rawText.trim().length > 0 ? rawText.slice(0, 400) : `Upstream request failed (HTTP ${hopRes.status}).`,
+    );
+    const classified = classifyRouteHopError(hopRes.status, parsedObj, safeMsg);
+
+    lastStatus = hopRes.status;
+    lastParsedObj = parsedObj;
+    lastMessage = safeMsg;
+    lastRetryAfter = retryAfter;
+
+    if (classified.stopImmediately) {
+      const headers = new Headers({
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Bifrost-Route': flow.slug,
+        'X-Bifrost-Route-Hops': String(hops),
+      });
+      if (retryAfter) {
+        headers.set('Retry-After', retryAfter);
+      }
+      return new Response(
+        parsedObj ? JSON.stringify(parsedObj) : JSON.stringify({ error: { message: safeMsg } }),
+        {
+          status: hopRes.status,
+          headers,
+        },
+      );
+    }
+
+    routeTrace.push({
+      hop: hops,
+      nodeId: node.id,
+      modelFullId: node.modelFullId,
+      errorCategory: classified.category,
+      status: hopRes.status,
+    });
+
+    const nextEdge =
+      hops < flow.maxHops
+        ? selectNextRoutingEdge(flow.graph, node.id, classified.category, visitedNodeIds)
+        : null;
+    if (!nextEdge) {
+      break;
+    }
+
+    const nextNode = nodesById.get(nextEdge.targetNodeId);
+    safeWriteSystemLog(
+      db,
+      'warn',
+      'failover',
+      `Route "${flow.slug}" hop ${hops} (${node.modelFullId}) failed with ${classified.category} (HTTP ${hopRes.status}); transitioning to "${nextNode?.modelFullId ?? nextEdge.targetNodeId}" via ${nextEdge.condition}`,
+      {
+        routeSlug: flow.slug,
+        hop: hops,
+        fromNodeId: node.id,
+        fromModelFullId: node.modelFullId,
+        toNodeId: nextEdge.targetNodeId,
+        toModelFullId: nextNode?.modelFullId ?? null,
+        errorCategory: classified.category,
+        httpStatus: hopRes.status,
+        matchedEdgeId: nextEdge.id,
+        matchedCondition: nextEdge.condition,
+      },
+      Math.floor(now() / 1000),
+    );
+
+    currentNodeId = nextEdge.targetNodeId;
+  }
+
+  return buildTerminalRouteErrorResponse(
+    lastStatus,
+    lastParsedObj,
+    lastMessage,
+    lastRetryAfter,
+    flow.slug,
+    hops,
+    routeTrace,
+  );
 }

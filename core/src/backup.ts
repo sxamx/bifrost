@@ -11,6 +11,7 @@ import { decryptSecret, encryptSecret, sha256Hex } from './crypto.js';
 import { writeSystemLog } from './db.js';
 import { validateProviderTargetUrl } from './marketplace.js';
 import { parseNodeEndpoint } from './nodes.js';
+import { RoutingFlowValidationError, validateRoutingFlowInput } from './routing-flows.js';
 import { validateProviderManifest } from './schema.js';
 
 export const BIFROST_BACKUP_MAGIC = Buffer.from('BIFROST1', 'ascii'); // 8 bytes
@@ -75,6 +76,7 @@ export interface BackupRestoredCounts {
   providers: number;
   providerKeys: number;
   models: number;
+  routingFlows: number;
   usageLogs: number;
   systemLogs: number;
   externalCache: number;
@@ -227,6 +229,19 @@ interface BackupExternalCacheRecord {
   fetched_at: number;
 }
 
+interface BackupRoutingFlowRecord {
+  id: string;
+  slug: string;
+  name: string;
+  description: string | null;
+  enabled: number;
+  entry_node_id: string;
+  graph_json: string;
+  max_hops: number;
+  created_at: number;
+  updated_at: number;
+}
+
 interface ValidatedBackupPayload {
   format: 'BIFROST1';
   schemaVersion: 1;
@@ -240,6 +255,7 @@ interface ValidatedBackupPayload {
   providers: BackupProviderRecord[];
   providerKeys: BackupProviderKeyRecord[];
   models: BackupModelRecord[];
+  routingFlows: BackupRoutingFlowRecord[];
   usageLogs: BackupUsageLogRecord[];
   systemLogs: BackupSystemLogRecord[];
   externalCache: BackupExternalCacheRecord[];
@@ -260,6 +276,7 @@ const ROOT_KEYS = new Set([
   'providers',
   'providerKeys',
   'models',
+  'routingFlows',
   'usageLogs',
   'systemLogs',
   'externalCache',
@@ -397,6 +414,19 @@ const SYSTEM_LOG_KEYS = new Set([
 ]);
 
 const CACHE_KEYS = new Set(['cache_key', 'payload_json', 'etag', 'fetched_at']);
+
+const ROUTING_FLOW_KEYS = new Set([
+  'id',
+  'slug',
+  'name',
+  'description',
+  'enabled',
+  'entry_node_id',
+  'graph_json',
+  'max_hops',
+  'created_at',
+  'updated_at',
+]);
 
 function deriveBackupKeyAsync(password: string, salt: Buffer): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -1127,6 +1157,65 @@ function validateBackupJsonPayload(
     },
   );
 
+  const routingFlows: BackupRoutingFlowRecord[] =
+    root.routingFlows === undefined
+      ? []
+      : reqArray(root, 'routingFlows').map((item, i) => {
+          const r = assertPlainRecordWithAllowedKeys(item, ROUTING_FLOW_KEYS, `routingFlows[${i}]`);
+          const enabled = reqInt(r, 'enabled', `routingFlows[${i}]`);
+          if (enabled !== 0 && enabled !== 1) {
+            throw new BackupValidationError(
+              `Invalid BIFROST1 payload: "routingFlows[${i}].enabled" must be 0 or 1.`,
+            );
+          }
+          const slug = reqString(r, 'slug', `routingFlows[${i}]`);
+          const name = reqString(r, 'name', `routingFlows[${i}]`);
+          const description = optString(r, 'description', `routingFlows[${i}]`);
+          const entryNodeId = reqString(r, 'entry_node_id', `routingFlows[${i}]`);
+          const graphJson = reqString(r, 'graph_json', `routingFlows[${i}]`);
+          const maxHops = reqInt(r, 'max_hops', `routingFlows[${i}]`);
+          let parsedGraph: unknown;
+          try {
+            parsedGraph = JSON.parse(graphJson);
+          } catch {
+            throw new BackupValidationError(
+              `Invalid BIFROST1 payload: "routingFlows[${i}].graph_json" is not valid JSON.`,
+            );
+          }
+          let validatedFlow;
+          try {
+            validatedFlow = validateRoutingFlowInput({
+              slug,
+              name,
+              description,
+              enabled: enabled === 1,
+              entryNodeId,
+              graph: parsedGraph,
+              maxHops,
+            });
+          } catch (err) {
+            const msg =
+              err instanceof RoutingFlowValidationError
+                ? err.message
+                : 'Invalid routing flow definition.';
+            throw new BackupValidationError(
+              `Invalid BIFROST1 payload: "routingFlows[${i}]" failed validation: ${msg}`,
+            );
+          }
+          return {
+            id: reqString(r, 'id', `routingFlows[${i}]`),
+            slug: validatedFlow.slug,
+            name: validatedFlow.name,
+            description: validatedFlow.description,
+            enabled: validatedFlow.enabled ? 1 : 0,
+            entry_node_id: validatedFlow.entryNodeId,
+            graph_json: JSON.stringify(validatedFlow.graph),
+            max_hops: validatedFlow.maxHops,
+            created_at: reqInt(r, 'created_at', `routingFlows[${i}]`),
+            updated_at: reqInt(r, 'updated_at', `routingFlows[${i}]`),
+          };
+        });
+
   return {
     format: 'BIFROST1',
     schemaVersion: 1,
@@ -1140,6 +1229,7 @@ function validateBackupJsonPayload(
     providers,
     providerKeys,
     models,
+    routingFlows,
     usageLogs,
     systemLogs,
     externalCache,
@@ -1183,6 +1273,7 @@ export async function exportEncryptedBackup(
   let providers: BackupProviderRecord[] = [];
   let providerKeys: BackupProviderKeyRecord[] = [];
   let models: BackupModelRecord[] = [];
+  let routingFlows: BackupRoutingFlowRecord[] = [];
   let usageLogs: BackupUsageLogRecord[] = [];
   let systemLogs: BackupSystemLogRecord[] = [];
   let externalCache: BackupExternalCacheRecord[] = [];
@@ -1488,6 +1579,30 @@ export async function exportEncryptedBackup(
         }))
       : [];
 
+    routingFlows = includeProvidersAndConfig
+      ? (
+          db
+            .prepare(
+              `SELECT id, slug, name, description, enabled, entry_node_id, graph_json, max_hops, created_at, updated_at
+               FROM routing_flows
+               ORDER BY created_at ASC, slug ASC`,
+            )
+            .all() as Array<Record<string, unknown>>
+        ).map((r) => ({
+          id: String(r.id),
+          slug: String(r.slug),
+          name: String(r.name),
+          description:
+            r.description === null || r.description === undefined ? null : String(r.description),
+          enabled: Number(r.enabled) === 1 ? 1 : 0,
+          entry_node_id: String(r.entry_node_id),
+          graph_json: String(r.graph_json),
+          max_hops: Number(r.max_hops),
+          created_at: Number(r.created_at),
+          updated_at: Number(r.updated_at),
+        }))
+      : [];
+
     usageLogs = exportUsage
       ? (
           db
@@ -1595,6 +1710,7 @@ export async function exportEncryptedBackup(
     providers,
     providerKeys,
     models,
+    routingFlows,
     usageLogs,
     systemLogs,
     externalCache,
@@ -1989,6 +2105,40 @@ export async function importEncryptedBackup(
       restoredModelsCount += 1;
     }
 
+    // 5b. Routing Flows (virtual route/<slug> DAGs)
+    const upsertRoutingFlowStmt = db.prepare(
+      `INSERT INTO routing_flows (
+         id, slug, name, description, enabled, entry_node_id, graph_json, max_hops, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         slug = excluded.slug,
+         name = excluded.name,
+         description = excluded.description,
+         enabled = excluded.enabled,
+         entry_node_id = excluded.entry_node_id,
+         graph_json = excluded.graph_json,
+         max_hops = excluded.max_hops,
+         created_at = excluded.created_at,
+         updated_at = excluded.updated_at`,
+    );
+    let restoredRoutingFlowsCount = 0;
+    for (const rf of payload.routingFlows) {
+      db.prepare(`DELETE FROM routing_flows WHERE slug = ? AND id != ?`).run(rf.slug, rf.id);
+      upsertRoutingFlowStmt.run(
+        rf.id,
+        rf.slug,
+        rf.name,
+        rf.description,
+        rf.enabled,
+        rf.entry_node_id,
+        rf.graph_json,
+        rf.max_hops,
+        rf.created_at,
+        rf.updated_at,
+      );
+      restoredRoutingFlowsCount += 1;
+    }
+
     // 6. User Model Access
     for (const u of payload.users) {
       db.prepare(`DELETE FROM user_model_access WHERE user_id = ?`).run(u.id);
@@ -2257,6 +2407,7 @@ export async function importEncryptedBackup(
       providers: payload.providers.length,
       providerKeys: restoredProviderKeysCount,
       models: restoredModelsCount,
+      routingFlows: restoredRoutingFlowsCount,
       usageLogs: restoredUsageLogsCount,
       systemLogs: restoredSystemLogsCount,
       externalCache: payload.externalCache.length,

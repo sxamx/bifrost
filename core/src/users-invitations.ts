@@ -75,15 +75,18 @@ function validateAndNormalizeAllowedModels(
       throw new UserHttpError(400, 'Each entry in "allowedModels" must be a string.');
     }
     const trimmed = item.trim();
-    if (!trimmed || trimmed.length > 200 || !MODEL_ACCESS_PATTERN_RE.test(trimmed)) {
+    const normalized = trimmed.toLowerCase().startsWith('route/')
+      ? trimmed.toLowerCase()
+      : trimmed;
+    if (!normalized || normalized.length > 200 || !MODEL_ACCESS_PATTERN_RE.test(normalized)) {
       throw new UserHttpError(
         400,
-        `Invalid model identifier "${trimmed}" in "allowedModels". Expected "provider/model", "provider/*", or "*".`,
+        `Invalid model identifier "${trimmed}" in "allowedModels". Expected "provider/model", "provider/*", "route/<slug>", or "*".`,
       );
     }
-    if (!seen.has(trimmed)) {
-      seen.add(trimmed);
-      deduped.push(trimmed);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      deduped.push(normalized);
     }
   }
 

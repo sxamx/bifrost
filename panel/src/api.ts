@@ -16,6 +16,7 @@ import type {
   CreateKeyResponse,
   CreateNodeInput,
   CreateNodeResult,
+  CreateRoutingFlowInput,
   EpochBenchmarkBlock,
   EpochBenchmarkRun,
   EpochEciSummary,
@@ -78,12 +79,20 @@ import type {
   QuotaUnit,
   ReasoningEffort,
   RotateNodeTokenResult,
+  RoutingEdgeCondition,
+  RoutingFlow,
+  RoutingFlowEdge,
+  RoutingFlowNode,
+  RoutingFlowSimulationOutcome,
+  RoutingFlowSimulationResult,
+  RoutingFlowSimulationStep,
   SetKeyEgressInput,
   SpeedMetricsData,
   StatusResponse,
   SystemLogEntry,
   SystemLogsResponse,
   SystemUpdateStatus,
+  UpdateRoutingFlowInput,
   UptimeDayCell,
 } from './types';
 
@@ -998,6 +1007,7 @@ function normalizeProviderModel(raw: unknown): ProviderModelItem {
           ? r.first_seen_at
           : undefined,
     active: r.active !== undefined ? Boolean(r.active) : true,
+    available: r.available !== undefined ? Boolean(r.available) : undefined,
     disabledByAdmin: Boolean(r.disabledByAdmin ?? r.disabled_by_admin ?? false),
     hasCatalogInfo:
       r.hasCatalogInfo !== undefined
@@ -1005,6 +1015,48 @@ function normalizeProviderModel(raw: unknown): ProviderModelItem {
         : r.has_catalog_info !== undefined
           ? Boolean(r.has_catalog_info)
           : undefined,
+    isVirtualRoute:
+      r.isVirtualRoute !== undefined || r.is_virtual_route !== undefined
+        ? Boolean(r.isVirtualRoute ?? r.is_virtual_route)
+        : fullId.toLowerCase().startsWith('route/')
+          ? true
+          : undefined,
+    routeId:
+      typeof r.routeId === 'string'
+        ? r.routeId
+        : typeof r.route_id === 'string'
+          ? r.route_id
+          : undefined,
+    routeSlug:
+      typeof r.routeSlug === 'string'
+        ? r.routeSlug
+        : typeof r.route_slug === 'string'
+          ? r.route_slug
+          : undefined,
+    routeName:
+      typeof r.routeName === 'string'
+        ? r.routeName
+        : typeof r.route_name === 'string'
+          ? r.route_name
+          : undefined,
+    routeDescription:
+      typeof r.routeDescription === 'string'
+        ? r.routeDescription
+        : typeof r.route_description === 'string'
+          ? r.route_description
+          : r.routeDescription === null || r.route_description === null
+            ? null
+            : undefined,
+    routeNodeCount:
+      typeof r.routeNodeCount === 'number' && Number.isFinite(r.routeNodeCount)
+        ? r.routeNodeCount
+        : typeof r.route_node_count === 'number' && Number.isFinite(r.route_node_count)
+          ? r.route_node_count
+          : undefined,
+    routeModels:
+      Array.isArray(r.routeModels) || Array.isArray(r.route_models)
+        ? asStringArray(r.routeModels ?? r.route_models)
+        : undefined,
   };
 }
 
@@ -1264,6 +1316,10 @@ export const api = {
     });
     const r = asRecord(raw);
     return normalizeProviderModel(r.model ?? raw);
+  },
+
+  getModel(fullId: string): Promise<ProviderModelItem> {
+    return this.getModelDetail(fullId);
   },
 
   async getModelBenchmarks(fullId: string): Promise<ModelBenchmarksData> {
@@ -2793,6 +2849,64 @@ export const api = {
     );
   },
 
+  /* Conditional Routing Flows — Virtual `route/<slug>` Models (Issue #129) */
+
+  async listRoutes(): Promise<RoutingFlow[]> {
+    const raw = await request<unknown>('/api/routes', { method: 'GET' });
+    const r = asRecord(raw);
+    const list = Array.isArray(r.routes) ? r.routes : Array.isArray(raw) ? raw : [];
+    return list.map(normalizeRoutingFlow);
+  },
+
+  async getRoute(idOrSlug: string): Promise<RoutingFlow> {
+    const raw = await request<unknown>(`/api/routes/${encodeURIComponent(idOrSlug)}`, {
+      method: 'GET',
+    });
+    const r = asRecord(raw);
+    return normalizeRoutingFlow(r.route ?? raw);
+  },
+
+  async createRoute(input: CreateRoutingFlowInput): Promise<RoutingFlow> {
+    const raw = await request<unknown>('/api/routes', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    const r = asRecord(raw);
+    return normalizeRoutingFlow(r.route ?? raw);
+  },
+
+  async updateRoute(id: string, input: UpdateRoutingFlowInput): Promise<RoutingFlow> {
+    const raw = await request<unknown>(`/api/routes/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+    const r = asRecord(raw);
+    return normalizeRoutingFlow(r.route ?? raw);
+  },
+
+  async deleteRoute(id: string): Promise<{ ok: boolean; id: string; slug: string }> {
+    const raw = await request<unknown>(`/api/routes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    const r = asRecord(raw);
+    return {
+      ok: Boolean(r.ok ?? true),
+      id: String(r.id ?? id),
+      slug: String(r.slug ?? ''),
+    };
+  },
+
+  async simulateRoute(
+    id: string,
+    nodeOutcomes?: Record<string, RoutingFlowSimulationOutcome>
+  ): Promise<RoutingFlowSimulationResult> {
+    const raw = await request<unknown>(`/api/routes/${encodeURIComponent(id)}/simulate`, {
+      method: 'POST',
+      body: JSON.stringify(nodeOutcomes ? { nodeOutcomes } : {}),
+    });
+    return normalizeRoutingFlowSimulationResult(raw);
+  },
+
   /* Internal API Keys (Phase 1: HU-03b) */
 
   getKeys(): Promise<KeysListResponse> {
@@ -3298,5 +3412,111 @@ function normalizePlaygroundChatMessage(raw: unknown): PlaygroundChatMessage {
           : null,
     metrics: normalizePlaygroundMessageMetrics(r.metrics),
     createdAt: asNum(r.createdAt ?? r.created_at, 0),
+  };
+}
+
+const VALID_ROUTING_EDGE_CONDITIONS = new Set<RoutingEdgeCondition>([
+  'on_rate_limit',
+  'on_modality_unsupported',
+  'on_other_error',
+  'on_any_error',
+]);
+
+const VALID_SIMULATION_OUTCOMES = new Set<RoutingFlowSimulationOutcome>([
+  'ok',
+  'rate_limit',
+  'modality_not_supported',
+  'other_error',
+]);
+
+function normalizeRoutingFlowNode(raw: unknown): RoutingFlowNode {
+  const r = asRecord(raw);
+  const pos = asRecord(r.position);
+  return {
+    id: String(r.id ?? ''),
+    modelFullId: String(r.modelFullId ?? r.model_full_id ?? ''),
+    label: typeof r.label === 'string' && r.label.trim().length > 0 ? r.label.trim() : null,
+    position: {
+      x: asNum(pos.x, 0),
+      y: asNum(pos.y, 0),
+    },
+  };
+}
+
+function normalizeRoutingFlowEdge(raw: unknown): RoutingFlowEdge {
+  const r = asRecord(raw);
+  const rawCond = String(r.condition ?? 'on_any_error') as RoutingEdgeCondition;
+  const condition: RoutingEdgeCondition = VALID_ROUTING_EDGE_CONDITIONS.has(rawCond)
+    ? rawCond
+    : 'on_any_error';
+  return {
+    id: String(r.id ?? ''),
+    sourceNodeId: String(r.sourceNodeId ?? r.source_node_id ?? ''),
+    targetNodeId: String(r.targetNodeId ?? r.target_node_id ?? ''),
+    condition,
+    priority: asNum(r.priority, 0),
+  };
+}
+
+function normalizeRoutingFlow(raw: unknown): RoutingFlow {
+  const r = asRecord(raw);
+  const slug = String(r.slug ?? '');
+  const graphRaw = asRecord(r.graph);
+  const rawNodes = Array.isArray(graphRaw.nodes) ? graphRaw.nodes : [];
+  const rawEdges = Array.isArray(graphRaw.edges) ? graphRaw.edges : [];
+  return {
+    id: String(r.id ?? ''),
+    slug,
+    virtualModelId: String(r.virtualModelId ?? r.virtual_model_id ?? (slug ? `route/${slug}` : '')),
+    name: String(r.name ?? slug),
+    description: typeof r.description === 'string' ? r.description : null,
+    enabled: r.enabled !== undefined ? Boolean(r.enabled) : true,
+    entryNodeId: String(r.entryNodeId ?? r.entry_node_id ?? ''),
+    graph: {
+      nodes: rawNodes.map(normalizeRoutingFlowNode),
+      edges: rawEdges.map(normalizeRoutingFlowEdge),
+    },
+    maxHops: asNum(r.maxHops ?? r.max_hops, 6),
+    createdAt: asNum(r.createdAt ?? r.created_at, 0),
+    updatedAt: asNum(r.updatedAt ?? r.updated_at, 0),
+  };
+}
+
+function normalizeRoutingFlowSimulationStep(raw: unknown): RoutingFlowSimulationStep {
+  const r = asRecord(raw);
+  const rawResult = String(r.result ?? 'ok') as RoutingFlowSimulationOutcome;
+  const result: RoutingFlowSimulationOutcome = VALID_SIMULATION_OUTCOMES.has(rawResult)
+    ? rawResult
+    : 'other_error';
+  const rawCond = typeof r.matchedCondition === 'string' ? r.matchedCondition : null;
+  const matchedCondition: RoutingEdgeCondition | null =
+    rawCond && VALID_ROUTING_EDGE_CONDITIONS.has(rawCond as RoutingEdgeCondition)
+      ? (rawCond as RoutingEdgeCondition)
+      : null;
+  return {
+    hop: asNum(r.hop, 0),
+    nodeId: String(r.nodeId ?? r.node_id ?? ''),
+    modelFullId: String(r.modelFullId ?? r.model_full_id ?? ''),
+    result,
+    matchedEdgeId: typeof r.matchedEdgeId === 'string' ? r.matchedEdgeId : null,
+    matchedCondition,
+    nextNodeId: typeof r.nextNodeId === 'string' ? r.nextNodeId : null,
+  };
+}
+
+function normalizeRoutingFlowSimulationResult(raw: unknown): RoutingFlowSimulationResult {
+  const r = asRecord(raw);
+  const slug = String(r.slug ?? '');
+  const rawSteps = Array.isArray(r.steps) ? r.steps : [];
+  return {
+    routeId: String(r.routeId ?? r.route_id ?? ''),
+    slug,
+    virtualModelId: String(r.virtualModelId ?? r.virtual_model_id ?? (slug ? `route/${slug}` : '')),
+    outcome: r.outcome === 'resolved' ? 'resolved' : 'failed',
+    resolvedNodeId: typeof r.resolvedNodeId === 'string' ? r.resolvedNodeId : null,
+    resolvedModelFullId: typeof r.resolvedModelFullId === 'string' ? r.resolvedModelFullId : null,
+    hops: asNum(r.hops, 0),
+    maxHops: asNum(r.maxHops ?? r.max_hops, 6),
+    steps: rawSteps.map(normalizeRoutingFlowSimulationStep),
   };
 }

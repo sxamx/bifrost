@@ -64,8 +64,16 @@ export interface FormattedModelItem {
   firstSeenAt: number;
   upstreamCreatedAt: number | null;
   active: boolean;
+  available?: boolean;
   disabledByAdmin: boolean;
   hasCatalogInfo: boolean;
+  isVirtualRoute?: boolean;
+  routeId?: string | null;
+  routeSlug?: string | null;
+  routeName?: string | null;
+  routeDescription?: string | null;
+  routeNodeCount?: number;
+  routeModels?: string[];
 }
 
 interface NormalizedCandidateModel {
