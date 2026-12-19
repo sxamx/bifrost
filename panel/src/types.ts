@@ -198,6 +198,18 @@ export interface PlaygroundChatTurn {
   createdAt: number;
 }
 
+export interface PlaygroundContextOptions {
+  action: 'preview' | 'trim' | 'compact' | 'compact-only' | 'reuse';
+  triggerPct?: number;
+  targetPct?: number;
+  omitTurns?: number;
+}
+
+export interface PlaygroundContextResult {
+  omittedMessages: number;
+  summarizedMessages?: number;
+}
+
 export interface PlaygroundChatRequest {
   model: string;
   messages: Array<{
@@ -212,6 +224,7 @@ export interface PlaygroundChatRequest {
   useDefaultSystemPrompt?: boolean;
   chatId?: string;
   stream?: boolean;
+  context?: PlaygroundContextOptions;
 }
 
 export interface PlaygroundChatResponse {
@@ -233,6 +246,7 @@ export interface PlaygroundChatResponse {
 export type PlaygroundMessageRole = 'user' | 'assistant' | 'system';
 
 export interface PlaygroundChatSettings {
+  contextPolicy?: { mode: 'off' | 'trim' | 'compact'; triggerPct: number; targetPct: number };
   reasoningEffort?: ReasoningEffort;
   temperature?: number | null;
   maxTokens?: number | null;
@@ -277,6 +291,8 @@ export interface PlaygroundChatDetail {
   settings?: PlaygroundChatSettings | null;
   inProgress?: boolean;
   messages: PlaygroundChatMessage[];
+  contextOmittedMessages?: number;
+  contextSummary?: { text: string; coveredMessages: number };
 }
 
 export interface AppendPlaygroundMessageInput {
@@ -805,6 +821,7 @@ export interface ProviderKeyItem {
 }
 
 export interface ProviderModelItem {
+  manual?: boolean;
   fullId: string;
   providerId: string;
   providerName?: string;
@@ -1044,4 +1061,60 @@ export interface RoutingFlowSimulationResult {
   hops: number;
   maxHops: number;
   steps: RoutingFlowSimulationStep[];
+}
+
+export type RouteStatsRange = 'today' | '24h' | '7d' | '30d';
+
+export interface RouteUsageStats {
+  totals: { totalTokens: number };
+  nodes: Array<{
+    nodeId: string | null;
+    modelFullId: string;
+    totalTokens: number;
+    tokenSharePct: number | null;
+    usageRecords: number;
+    errorRecords: number;
+    avgTtftMs: number | null;
+    avgTokensPerSec: number | null;
+  }>;
+}
+
+export interface RouteExecutionPage {
+  summary: {
+    requests: number;
+    succeeded: number;
+    failed: number;
+    cancelled: number;
+    quotaRejected: number;
+    withFallback: number;
+  };
+  executions: Array<{
+    id: string;
+    createdAt: number;
+    durationMs: number;
+    outcome: 'ok' | 'error' | 'cancelled' | 'quota_rejected';
+    resolvedModelFullId: string | null;
+    steps: Array<{
+      nodeId: string;
+      modelFullId: string;
+      status: number;
+      errorCategory: string | null;
+      matchedCondition?: string;
+    }>;
+  }>;
+  nextBefore: number | null;
+}
+
+export interface RetentionPolicy {
+  usageDays: number | null;
+  systemDays: number | null;
+}
+
+export interface RetentionPreview {
+  policy: RetentionPolicy;
+  previewedAt: number;
+  usageBefore: number | null;
+  systemBefore: number | null;
+  usageRows: number;
+  systemRows: number;
 }

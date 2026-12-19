@@ -1,3 +1,6 @@
+import type { RouteExecutionPage, RouteStatsRange, RouteUsageStats } from './types';
+import type { RetentionPolicy, RetentionPreview } from './types';
+import type { PlaygroundContextResult } from './types';
 import type {
   ActivityGroupBy,
   ActivityMetricsData,
@@ -1010,6 +1013,7 @@ function normalizeProviderModel(raw: unknown): ProviderModelItem {
     active: r.active !== undefined ? Boolean(r.active) : true,
     available: r.available !== undefined ? Boolean(r.available) : undefined,
     disabledByAdmin: Boolean(r.disabledByAdmin ?? r.disabled_by_admin ?? false),
+    ...(r.manual === true ? { manual: true } : {}),
     hasCatalogInfo:
       r.hasCatalogInfo !== undefined
         ? Boolean(r.hasCatalogInfo)
@@ -1333,10 +1337,17 @@ export const api = {
 
   /* Phase 6 / HU-43b — Playground Chat (HU-22, HU-43b) */
 
+  runPlaygroundContext(input: PlaygroundChatRequest) {
+    return request<{ context: PlaygroundContextResult }>('/api/playground/chat', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+
   streamPlaygroundChat(
     input: PlaygroundChatRequest,
     onDelta?: (partialText: string, partialReasoning?: string) => void,
-    options?: { signal?: AbortSignal }
+    options?: { signal?: AbortSignal; onContext?: (context: PlaygroundContextResult) => void }
   ): Promise<PlaygroundChatResponse> {
     return this.sendPlaygroundChat(
       { ...input, stream: input.stream ?? true },
@@ -1348,7 +1359,7 @@ export const api = {
   async sendPlaygroundChat(
     input: PlaygroundChatRequest,
     onDelta?: (partialText: string, partialReasoning?: string) => void,
-    options?: { signal?: AbortSignal }
+    options?: { signal?: AbortSignal; onContext?: (context: PlaygroundContextResult) => void }
   ): Promise<PlaygroundChatResponse> {
     const startedMs = performance.now();
     let firstTokenMs: number | null = null;
@@ -1373,6 +1384,7 @@ export const api = {
     if (typeof input.chatId === 'string' && input.chatId.trim().length > 0) {
       payload.chatId = input.chatId.trim();
     }
+    if (input.context) payload.context = input.context;
     if (typeof input.stream === 'boolean') {
       payload.stream = input.stream;
     }
@@ -1432,6 +1444,13 @@ export const api = {
           : retryAfterHeader.trim();
       }
       throw new ApiError(errMsg, response.status, errPayload);
+    }
+
+    if (response.headers.has('X-Bifrost-Context-Estimated-Tokens')) {
+      options?.onContext?.({
+        omittedMessages: Number(response.headers.get('X-Bifrost-Context-Omitted') ?? 0),
+        summarizedMessages: Number(response.headers.get('X-Bifrost-Context-Summarized') ?? 0),
+      });
     }
 
     const contentType = response.headers.get('content-type') ?? '';
@@ -2203,6 +2222,30 @@ export const api = {
     };
   },
 
+  getRetentionPolicy(signal: AbortSignal) {
+    return request<{ policy: RetentionPolicy }>('/api/system/retention', { signal });
+  },
+
+  previewRetention(policy: RetentionPolicy) {
+    return request<RetentionPreview>('/api/system/retention', {
+      method: 'POST',
+      body: JSON.stringify(policy),
+    });
+  },
+
+  saveRetention(preview: RetentionPreview) {
+    return request<{ policy: RetentionPolicy }>('/api/system/retention', {
+      method: 'PUT',
+      body: JSON.stringify({
+        ...preview.policy,
+        previewedAt: preview.previewedAt,
+        usageRows: preview.usageRows,
+        systemRows: preview.systemRows,
+        confirm: true,
+      }),
+    });
+  },
+
   async getSystemLogs(filters: {
     level?: string;
     category?: string;
@@ -2698,6 +2741,10 @@ export const api = {
     }
   },
 
+  createProviderFromUrl(input: { id: string; name: string; baseUrl: string }): Promise<unknown> {
+    return request('/api/providers/local-url', { method: 'POST', body: JSON.stringify(input) });
+  },
+
   async getProviders(): Promise<ProvidersResponse> {
     const raw = await request<unknown>('/api/providers', { method: 'GET' });
     const r = asRecord(raw);
@@ -2808,6 +2855,17 @@ export const api = {
     });
   },
 
+  setManualProviderModel(
+    providerId: string,
+    modelId: string,
+    operation: 'add' | 'remove',
+  ): Promise<{ ok: true; fullId: string }> {
+    return request<{ ok: true; fullId: string }>(
+      `/api/providers/${encodeURIComponent(providerId)}/manual-models`,
+      { method: operation === 'add' ? 'POST' : 'DELETE', body: JSON.stringify({ modelId }) },
+    );
+  },
+
   async detectProviderModels(
     providerId: string,
     previousCount?: number
@@ -2851,6 +2909,24 @@ export const api = {
   },
 
   /* Conditional Routing Flows — Virtual `route/<slug>` Models (Issue #129) */
+
+  getRouteUsage(id: string, range: RouteStatsRange, signal: AbortSignal): Promise<RouteUsageStats> {
+    return request<RouteUsageStats>(
+      `/api/routes/${encodeURIComponent(id)}/usage?range=${range}`,
+      { signal },
+    );
+  },
+
+  getRouteExecutions(
+    id: string, range: RouteStatsRange, before: number | null, signal: AbortSignal,
+  ): Promise<RouteExecutionPage> {
+    const query = new URLSearchParams({ range });
+    if (before !== null) query.set('before', String(before));
+    return request<RouteExecutionPage>(
+      `/api/routes/${encodeURIComponent(id)}/executions?${query}`,
+      { signal },
+    );
+  },
 
   async listRoutes(): Promise<RoutingFlow[]> {
     const raw = await request<unknown>('/api/routes', { method: 'GET' });
@@ -3032,11 +3108,16 @@ export const api = {
       'settings' in r ? normalizePlaygroundChatSettings(r.settings) : (chat.settings ?? null);
     const inProgress =
       typeof r.inProgress === 'boolean' ? r.inProgress : Boolean(chat.inProgress);
+    const summary = asRecord(r.contextSummary);
     return {
       chat: { ...chat, settings, inProgress },
       settings,
       inProgress,
       messages: messagesRaw.map(normalizePlaygroundChatMessage),
+      contextOmittedMessages: typeof r.contextOmittedMessages === 'number' ? r.contextOmittedMessages : 0,
+      ...(typeof summary.text === 'string' && typeof summary.coveredMessages === 'number'
+        ? { contextSummary: { text: summary.text, coveredMessages: summary.coveredMessages } }
+        : {}),
     };
   },
 
@@ -3282,6 +3363,13 @@ function normalizePlaygroundChatSettings(raw: unknown): PlaygroundChatSettings |
   }
   if ('systemPrompt' in r) {
     out.systemPrompt = typeof r.systemPrompt === 'string' ? r.systemPrompt : null;
+    hasAny = true;
+  }
+  const contextPolicy = asRecord(r.contextPolicy);
+  const { mode, triggerPct, targetPct } = contextPolicy;
+  if ((mode === 'off' || mode === 'trim' || mode === 'compact') &&
+      typeof triggerPct === 'number' && typeof targetPct === 'number') {
+    out.contextPolicy = { mode, triggerPct, targetPct };
     hasAny = true;
   }
   return hasAny ? out : null;
