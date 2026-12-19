@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError, DEFAULT_PLAYGROUND_SYSTEM_PROMPT } from '../api';
 import type {
   PlaygroundChatMessage,
+  PlaygroundChatRequest,
   PlaygroundChatSettings,
   PlaygroundChatSummary,
   PlaygroundChatTurn,
@@ -26,6 +27,21 @@ const DEFAULT_REASONING_EFFORT: ReasoningEffort = 'none';
 interface DisplayChatTurn extends PlaygroundChatTurn {
   error?: string | null;
   errorCode?: string | null;
+}
+
+function contextTurns(turns: DisplayChatTurn[]): DisplayChatTurn[] {
+  return turns.filter((turn) => {
+    const content = turn.content.trim();
+    const error = (turn.error ?? '').trim();
+    return !(turn.role === 'assistant' && (error || turn.errorCode) &&
+      (!content || !error || content === error));
+  });
+}
+
+function contextMessages(turns: DisplayChatTurn[]): PlaygroundChatRequest['messages'] {
+  return contextTurns(turns).map(({ role, content, attachments }) => ({
+    role, content, ...(attachments?.length ? { attachments } : {}),
+  }));
 }
 
 interface PlaygroundErrorState {
@@ -248,6 +264,15 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [activeChatInProgress, setActiveChatInProgress] = useState(false);
   const [loadingChatId, setLoadingChatId] = useState<string | null>(null);
+  const [contextMode, setContextMode] = useState<'off' | 'trim' | 'compact'>('off');
+  const [contextThreshold, setContextThreshold] = useState(85);
+  const [contextTarget, setContextTarget] = useState(65);
+  const [contextTurnCount, setContextTurnCount] = useState(1);
+  const [pendingTrim, setPendingTrim] = useState<number | null>(null);
+  const [contextBusy, setContextBusy] = useState(false);
+  const [contextNotice, setContextNotice] = useState('');
+  const [contextSummary, setContextSummary] = useState<{ text: string; coveredMessages: number }>();
+  const [contextOmitted, setContextOmitted] = useState(0);
   const [creatingChat, setCreatingChat] = useState(Boolean(initialModelFullId));
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState<boolean>(() =>
@@ -475,6 +500,9 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
         : String(DEFAULT_MAX_TOKENS)
     );
     setSystemPrompt(typeof settings?.systemPrompt === 'string' ? settings.systemPrompt : '');
+    setContextMode(settings?.contextPolicy?.mode ?? 'off');
+    setContextThreshold(settings?.contextPolicy?.triggerPct ?? 85);
+    setContextTarget(settings?.contextPolicy?.targetPct ?? 65);
   }, []);
 
   const persistChatConfig = useCallback(
@@ -571,6 +599,10 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
         const detail = await api.getPlaygroundChat(chatId);
         if (!isMountedRef.current || reqId !== loadChatReqIdRef.current) return;
         const inProgress = Boolean(detail.inProgress ?? detail.chat.inProgress);
+        setPendingTrim(null);
+        setContextNotice('');
+        setContextSummary(detail.contextSummary);
+        setContextOmitted(detail.contextOmittedMessages ?? 0);
         setActiveChatId(detail.chat.id);
         activeChatIdRef.current = detail.chat.id;
         setActiveChatInProgress(inProgress);
@@ -692,6 +724,23 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   const isSelectedModelDisabled = Boolean(
     selectedModel && !modelsLoading && !currentModelObj
   );
+  const includedTurns = contextTurns(turns);
+  const contextualTurnIndexes = new Map(includedTurns.map((turn, index) => [turn.id, index]));
+  const includedSummary = contextSummary;
+  const estimatedHistoryTokens = includedTurns.slice(includedSummary?.coveredMessages ?? 0)
+    .reduce((sum, turn) => sum + Math.ceil((turn.content.length + 12) / 4) +
+      (turn.attachments?.length ?? 0) * 64, 0);
+  const estimatedSummaryTokens = includedSummary
+    ? Math.ceil((JSON.stringify(includedSummary.text).length + 72) / 4) : 0;
+  const effectiveSystemText = systemPrompt.trim() || (useDefaultSystemPrompt ? DEFAULT_PLAYGROUND_SYSTEM_PROMPT : '');
+  const estimatedSystemTokens = effectiveSystemText ? Math.ceil((effectiveSystemText.length + 12) / 4) : 0;
+  const estimatedDraftTokens = promptInput.trim() || pendingAttachments.length
+    ? Math.ceil((promptInput.trim().length + 12) / 4) + pendingAttachments.length * 64 : 0;
+  const estimatedContextTokens = estimatedHistoryTokens + estimatedSystemTokens + estimatedDraftTokens + estimatedSummaryTokens;
+  const inputBudget = !currentModelObj?.isVirtualRoute && currentModelObj?.contextLength
+    ? currentModelObj.contextLength - parseClampedMaxTokens(maxTokensInput) : null;
+  const contextPct = inputBudget !== null && inputBudget > 0
+    ? Math.round((estimatedContextTokens / inputBudget) * 100) : null;
   const supportsReasoning = Boolean(currentModelObj?.capabilities?.reasoning);
   const supportsImageInput = modelDeclaresImageInput(currentModelObj);
   const fallbackVisionModel =
@@ -900,6 +949,9 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
           ? overrides.maxTokens
           : parseClampedMaxTokens(maxTokensInput),
       systemPrompt: normalizedPrompt,
+      contextPolicy: overrides?.contextPolicy ?? {
+        mode: contextMode, triggerPct: contextThreshold, targetPct: contextTarget,
+      },
     };
   }
 
@@ -994,7 +1046,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
     try {
       const created = await api.createPlaygroundChat({
         modelFullId,
-        settings: buildCurrentSettings(),
+        settings: buildCurrentSettings({ contextPolicy: { mode: 'off', triggerPct: 85, targetPct: 65 } }),
       });
       if (!isMountedRef.current) return;
       setChats((prev) => upsertChatSummary(prev, created));
@@ -1002,6 +1054,13 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
       activeChatIdRef.current = created.id;
       setSelectedModel(modelFullId ?? '');
       setActiveChatInProgress(false);
+      setContextMode('off');
+      setContextThreshold(85);
+      setContextTarget(65);
+      setPendingTrim(null);
+      setContextNotice('');
+      setContextSummary(undefined);
+      setContextOmitted(0);
       setTurns([]);
       setPromptInput('');
       attachmentEpochRef.current += 1;
@@ -1115,6 +1174,54 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
     }
   }
 
+  function changeContextPolicy(mode: typeof contextMode, triggerPct: number, targetPct: number) {
+    setContextMode(mode);
+    setContextThreshold(triggerPct);
+    setContextTarget(targetPct);
+    if (activeChatId) {
+      persistChatConfig(activeChatId, selectedModel, buildCurrentSettings({
+        contextPolicy: { mode, triggerPct, targetPct },
+      }), 0);
+    }
+  }
+
+  async function manualContext(action: 'preview' | 'compact-only') {
+    if (contextBusy || sending || activeChatInProgress || !selectedModel || turns.length === 0) return;
+    if (action === 'compact-only' && !activeChatId) return;
+    const chatId = activeChatId;
+    setContextBusy(true);
+    setContextNotice(action === 'compact-only' ? 'Compactando historial…' : 'Calculando recorte…');
+    try {
+      const result = await api.runPlaygroundContext({
+        model: selectedModel,
+        chatId: chatId ?? undefined,
+        messages: contextMessages(turns),
+        useDefaultSystemPrompt,
+        systemPrompt: systemPrompt.trim(),
+        maxTokens: parseClampedMaxTokens(maxTokensInput),
+        context: { action, omitTurns: contextTurnCount },
+      });
+      if (activeChatIdRef.current !== chatId) return;
+      if (action === 'preview') {
+        setPendingTrim(result.context.omittedMessages > 0 ? contextTurnCount : null);
+        setContextNotice(result.context.omittedMessages > 0
+          ? `Se omitirán ${result.context.omittedMessages} mensajes en el próximo envío.`
+          : 'No hay turnos anteriores para recortar.');
+      } else if (chatId) {
+        const detail = await api.getPlaygroundChat(chatId);
+        if (activeChatIdRef.current !== chatId) return;
+        setContextSummary(detail.contextSummary);
+        setContextNotice(`${result.context.summarizedMessages ?? 0} mensajes incluidos en el resumen.`);
+      }
+    } catch (err) {
+      if (activeChatIdRef.current === chatId) setContextNotice(
+        err instanceof Error ? err.message : 'No se pudo preparar el contexto.',
+      );
+    } finally {
+      setContextBusy(false);
+    }
+  }
+
   async function handleSendMessage(e: React.FormEvent) {
     e.preventDefault();
     setChatError(null);
@@ -1129,6 +1236,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
       creatingChat ||
       createChatInFlightRef.current ||
       isSelectedModelDisabled ||
+      contextBusy ||
       sending ||
       processingImages ||
       activeChatInProgress
@@ -1168,34 +1276,11 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
     setStreamingReasoning('');
     setStreamingContent('');
 
-    const apiMessages: Array<{
-      role: 'system' | 'user' | 'assistant';
-      content: string;
-      attachments?: PlaygroundImageAttachment[];
-    }> = [];
-    if (trimmedSystemPrompt.length > 0) {
-      apiMessages.push({ role: 'system', content: trimmedSystemPrompt });
-    }
-    for (const t of nextHistory) {
-      const trimmedContent = t.content.trim();
-      const trimmedError = (t.error ?? '').trim();
-      if (
-        t.role === 'assistant' &&
-        (trimmedError.length > 0 || Boolean(t.errorCode)) &&
-        (!trimmedContent || !trimmedError || trimmedContent === trimmedError)
-      ) {
-        continue;
-      }
-      if (t.attachments && t.attachments.length > 0) {
-        apiMessages.push({
-          role: t.role,
-          content: t.content,
-          attachments: t.attachments,
-        });
-      } else {
-        apiMessages.push({ role: t.role, content: t.content });
-      }
-    }
+    const apiMessages = contextMessages(nextHistory);
+    const action = pendingTrim !== null ? 'trim'
+      : contextMode !== 'off' ? contextMode : contextSummary ? 'reuse' : null;
+    setContextNotice(action === 'compact' ? 'Preparando contexto; se compactará si supera el umbral…'
+      : action === 'trim' ? 'Preparando recorte de contexto…' : '');
 
     let targetChatId = activeChatId;
     try {
@@ -1228,13 +1313,27 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
           reasoningEffort: effectiveReasoning,
           ...(trimmedSystemPrompt ? { systemPrompt: trimmedSystemPrompt } : {}),
           useDefaultSystemPrompt,
+          ...(action ? { context: {
+            action,
+            triggerPct: contextThreshold,
+            targetPct: contextTarget,
+            ...(pendingTrim !== null ? { omitTurns: pendingTrim } : {}),
+          } } : {}),
           chatId: targetChatId,
           stream: true,
         },
         (partial, partialReasoning) => {
           pushStreamBuffer(reqId, partial, partialReasoning ?? '');
         },
-        { signal: controller.signal }
+        { signal: controller.signal, onContext: (result) => {
+          if (reqId !== reqIdRef.current || activeChatIdRef.current !== targetChatId) return;
+          setContextOmitted(result.omittedMessages);
+          setPendingTrim(null);
+          const notes: string[] = [];
+          if (result.omittedMessages) notes.push(`${result.omittedMessages} mensajes omitidos.`);
+          if (result.summarizedMessages) notes.push(`${result.summarizedMessages} mensajes resumidos.`);
+          setContextNotice(notes.join(' '));
+        } }
       );
 
       if (streamAbortRef.current === controller) {
@@ -1243,6 +1342,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
       if (!isMountedRef.current) return;
 
       if (reqId === reqIdRef.current && activeChatIdRef.current === targetChatId) {
+        if (!action) setContextOmitted(0);
         cancelStreamSmoothing(true);
         const assistantTurn: DisplayChatTurn = {
           id: `a-${Date.now()}`,
@@ -1264,7 +1364,9 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
           void api
             .getPlaygroundChat(targetChatId)
             .then((detail) => {
-              if (!isMountedRef.current || activeChatIdRef.current !== targetChatId) return;
+              if (!isMountedRef.current || activeChatIdRef.current !== targetChatId || reqId !== reqIdRef.current) return;
+              setContextSummary(detail.contextSummary);
+              setContextOmitted(detail.contextOmittedMessages ?? 0);
               const running = Boolean(detail.inProgress ?? detail.chat.inProgress);
               setActiveChatInProgress(running);
               setChats((prev) => upsertChatSummary(prev, { ...detail.chat, inProgress: running }));
@@ -1303,6 +1405,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
       setSending(false);
       setActiveChatInProgress(false);
 
+      if (action) setContextNotice('');
       const parsedErr = extractPlaygroundError(
         err,
         'Error al completar la petición en el Playground.'
@@ -2011,6 +2114,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
             ) : (
               <>
                 {turns.map((turn) => {
+                  const contextIndex = contextualTurnIndexes.get(turn.id);
                   const hasTurnError = Boolean(turn.error || turn.errorCode);
                   const turnErrorClass = hasTurnError
                     ? isModalityNotSupportedCode(turn.errorCode)
@@ -2030,6 +2134,12 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
                     key={turn.id}
                     className={`chat-bubble ${turn.role}${turnErrorClass}`}
                   >
+                    {contextIndex !== undefined && contextIndex < (contextSummary?.coveredMessages ?? 0) ? (
+                      <span className="meta-tag">Incluido en el resumen</span>
+                    ) : contextIndex !== undefined &&
+                        contextIndex < (contextSummary?.coveredMessages ?? 0) + contextOmitted ? (
+                      <span className="meta-tag">Omitido del contexto</span>
+                    ) : null}
                     {turn.reasoningContent ? (
                       <details
                         style={{
@@ -2268,6 +2378,57 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
               </span>
             </div>
           ) : null}
+
+          <details className="pg-context-controls">
+            <summary>Contexto ≈ {estimatedContextTokens.toLocaleString('es-ES')} tokens
+              {contextPct === null ? '' : ` · ${contextPct} %`}
+            </summary>
+            <div className="pg-context-fields">
+              <label>Al enviar
+                <select className="input" aria-label="Gestión de contexto al enviar" value={contextMode}
+                  disabled={sending || contextBusy}
+                  onChange={(event) => changeContextPolicy(event.target.value as typeof contextMode, contextThreshold, contextTarget)}>
+                  <option value="off">Desactivado</option>
+                  <option value="trim">Recorte automático</option>
+                  <option value="compact">Compactación automática</option>
+                </select>
+              </label>
+              <label>Umbral %
+                <input className="input" type="number" min={2} max={100} value={contextThreshold}
+                  disabled={sending || contextBusy}
+                  onChange={(event) => {
+                    const value = Math.max(2, Math.min(100, Math.trunc(Number(event.target.value) || 2)));
+                    changeContextPolicy(contextMode, value, Math.min(contextTarget, value - 1));
+                  }} />
+              </label>
+              <label>Objetivo %
+                <input className="input" type="number" min={1} max={contextThreshold - 1} value={contextTarget}
+                  disabled={sending || contextBusy}
+                  onChange={(event) => changeContextPolicy(contextMode, contextThreshold, Math.max(1,
+                    Math.min(contextThreshold - 1, Math.trunc(Number(event.target.value) || 1))))} />
+              </label>
+              <label>Turnos antiguos
+                <input className="input" type="number" min={1} max={100} value={contextTurnCount}
+                  disabled={sending || contextBusy}
+                  onChange={(event) => setContextTurnCount(Math.max(1,
+                    Math.min(100, Math.trunc(Number(event.target.value) || 1))))} />
+              </label>
+              <button type="button" className="btn btn-secondary btn-sm"
+                disabled={contextBusy || sending || activeChatInProgress || !selectedModel || !turns.length}
+                onClick={() => void manualContext('preview')}>Recortar próximo envío</button>
+              <button type="button" className="btn btn-secondary btn-sm"
+                disabled={contextBusy || sending || activeChatInProgress || !selectedModel || !activeChatId || !turns.length}
+                onClick={() => void manualContext('compact-only')}>Compactar ahora</button>
+              {pendingTrim !== null && <button type="button" className="btn btn-ghost btn-sm"
+                onClick={() => { setPendingTrim(null); setContextNotice(''); }}>Quitar recorte</button>}
+            </div>
+            <p className="field-hint">Estimación del texto y adjuntos. Compactar envía el texto de los turnos antiguos al modelo seleccionado para resumirlo.</p>
+            <p className="field-hint">Sistema: {estimatedSystemTokens} · Historial: {estimatedHistoryTokens} · Borrador: {estimatedDraftTokens} · Resumen: {estimatedSummaryTokens}</p>
+            {contextSummary && <details><summary>Ver resumen cifrado del chat</summary>
+              <p className="pg-context-summary-text">{contextSummary.text}</p>
+            </details>}
+          </details>
+          {contextNotice && <p className="field-hint" role="status">{contextNotice}</p>}
 
           <form onSubmit={handleSendMessage} className="chat-composer">
             <input

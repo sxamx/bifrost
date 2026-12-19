@@ -1,5 +1,6 @@
 import type { RouteExecutionPage, RouteStatsRange, RouteUsageStats } from './types';
 import type { RetentionPolicy, RetentionPreview } from './types';
+import type { PlaygroundContextResult } from './types';
 import type {
   ActivityGroupBy,
   ActivityMetricsData,
@@ -1336,10 +1337,17 @@ export const api = {
 
   /* Phase 6 / HU-43b — Playground Chat (HU-22, HU-43b) */
 
+  runPlaygroundContext(input: PlaygroundChatRequest) {
+    return request<{ context: PlaygroundContextResult }>('/api/playground/chat', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+
   streamPlaygroundChat(
     input: PlaygroundChatRequest,
     onDelta?: (partialText: string, partialReasoning?: string) => void,
-    options?: { signal?: AbortSignal }
+    options?: { signal?: AbortSignal; onContext?: (context: PlaygroundContextResult) => void }
   ): Promise<PlaygroundChatResponse> {
     return this.sendPlaygroundChat(
       { ...input, stream: input.stream ?? true },
@@ -1351,7 +1359,7 @@ export const api = {
   async sendPlaygroundChat(
     input: PlaygroundChatRequest,
     onDelta?: (partialText: string, partialReasoning?: string) => void,
-    options?: { signal?: AbortSignal }
+    options?: { signal?: AbortSignal; onContext?: (context: PlaygroundContextResult) => void }
   ): Promise<PlaygroundChatResponse> {
     const startedMs = performance.now();
     let firstTokenMs: number | null = null;
@@ -1376,6 +1384,7 @@ export const api = {
     if (typeof input.chatId === 'string' && input.chatId.trim().length > 0) {
       payload.chatId = input.chatId.trim();
     }
+    if (input.context) payload.context = input.context;
     if (typeof input.stream === 'boolean') {
       payload.stream = input.stream;
     }
@@ -1435,6 +1444,13 @@ export const api = {
           : retryAfterHeader.trim();
       }
       throw new ApiError(errMsg, response.status, errPayload);
+    }
+
+    if (response.headers.has('X-Bifrost-Context-Estimated-Tokens')) {
+      options?.onContext?.({
+        omittedMessages: Number(response.headers.get('X-Bifrost-Context-Omitted') ?? 0),
+        summarizedMessages: Number(response.headers.get('X-Bifrost-Context-Summarized') ?? 0),
+      });
     }
 
     const contentType = response.headers.get('content-type') ?? '';
@@ -3092,11 +3108,16 @@ export const api = {
       'settings' in r ? normalizePlaygroundChatSettings(r.settings) : (chat.settings ?? null);
     const inProgress =
       typeof r.inProgress === 'boolean' ? r.inProgress : Boolean(chat.inProgress);
+    const summary = asRecord(r.contextSummary);
     return {
       chat: { ...chat, settings, inProgress },
       settings,
       inProgress,
       messages: messagesRaw.map(normalizePlaygroundChatMessage),
+      contextOmittedMessages: typeof r.contextOmittedMessages === 'number' ? r.contextOmittedMessages : 0,
+      ...(typeof summary.text === 'string' && typeof summary.coveredMessages === 'number'
+        ? { contextSummary: { text: summary.text, coveredMessages: summary.coveredMessages } }
+        : {}),
     };
   },
 
@@ -3342,6 +3363,13 @@ function normalizePlaygroundChatSettings(raw: unknown): PlaygroundChatSettings |
   }
   if ('systemPrompt' in r) {
     out.systemPrompt = typeof r.systemPrompt === 'string' ? r.systemPrompt : null;
+    hasAny = true;
+  }
+  const contextPolicy = asRecord(r.contextPolicy);
+  const { mode, triggerPct, targetPct } = contextPolicy;
+  if ((mode === 'off' || mode === 'trim' || mode === 'compact') &&
+      typeof triggerPct === 'number' && typeof targetPct === 'number') {
+    out.contextPolicy = { mode, triggerPct, targetPct };
     hasAny = true;
   }
   return hasAny ? out : null;

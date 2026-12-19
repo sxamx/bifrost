@@ -5446,3 +5446,9 @@ select.input {
   flex: 1 1 220px;
   min-width: 0;
 }
+.pg-context-controls { padding: 8px 12px; border-top: 1px solid var(--line); }
+.pg-context-controls > summary { cursor: pointer; font-size: .82rem; }
+.pg-context-fields { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; margin: 8px 0; }
+.pg-context-fields label { font-size: .8rem; }
+.pg-context-fields input { width: 92px; }
+.pg-context-summary-text { white-space: pre-wrap; overflow-wrap: anywhere; }

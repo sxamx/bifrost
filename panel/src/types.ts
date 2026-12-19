@@ -198,6 +198,18 @@ export interface PlaygroundChatTurn {
   createdAt: number;
 }
 
+export interface PlaygroundContextOptions {
+  action: 'preview' | 'trim' | 'compact' | 'compact-only' | 'reuse';
+  triggerPct?: number;
+  targetPct?: number;
+  omitTurns?: number;
+}
+
+export interface PlaygroundContextResult {
+  omittedMessages: number;
+  summarizedMessages?: number;
+}
+
 export interface PlaygroundChatRequest {
   model: string;
   messages: Array<{
@@ -212,6 +224,7 @@ export interface PlaygroundChatRequest {
   useDefaultSystemPrompt?: boolean;
   chatId?: string;
   stream?: boolean;
+  context?: PlaygroundContextOptions;
 }
 
 export interface PlaygroundChatResponse {
@@ -233,6 +246,7 @@ export interface PlaygroundChatResponse {
 export type PlaygroundMessageRole = 'user' | 'assistant' | 'system';
 
 export interface PlaygroundChatSettings {
+  contextPolicy?: { mode: 'off' | 'trim' | 'compact'; triggerPct: number; targetPct: number };
   reasoningEffort?: ReasoningEffort;
   temperature?: number | null;
   maxTokens?: number | null;
@@ -277,6 +291,8 @@ export interface PlaygroundChatDetail {
   settings?: PlaygroundChatSettings | null;
   inProgress?: boolean;
   messages: PlaygroundChatMessage[];
+  contextOmittedMessages?: number;
+  contextSummary?: { text: string; coveredMessages: number };
 }
 
 export interface AppendPlaygroundMessageInput {
