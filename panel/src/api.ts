@@ -2700,6 +2700,10 @@ export const api = {
     }
   },
 
+  createProviderFromUrl(input: { id: string; name: string; baseUrl: string }): Promise<unknown> {
+    return request('/api/providers/local-url', { method: 'POST', body: JSON.stringify(input) });
+  },
+
   async getProviders(): Promise<ProvidersResponse> {
     const raw = await request<unknown>('/api/providers', { method: 'GET' });
     const r = asRecord(raw);
