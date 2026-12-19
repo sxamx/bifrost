@@ -860,9 +860,11 @@ export async function syncProviderModels(options: {
 
     const existingMap = new Map(existingRows.map((r) => [r.full_id, r]));
     const incomingFullIds = new Set(candidates.map((c) => c.fullId));
-    db.prepare('DELETE FROM provider_model_rejections WHERE provider_id = ?').run(providerId);
+    const clearRejection = db.prepare(
+      'DELETE FROM provider_model_rejections WHERE provider_id = ? AND model_id = ?',
+    );
     const insertRejection = db.prepare(
-      'INSERT INTO provider_model_rejections (provider_id, model_id) VALUES (?, ?)',
+      'INSERT OR IGNORE INTO provider_model_rejections (provider_id, model_id) VALUES (?, ?)',
     );
     for (const modelId of rejectedIds) {
       if (!incomingFullIds.has(`${providerId}/${modelId}`)) insertRejection.run(providerId, modelId);
@@ -893,6 +895,7 @@ export async function syncProviderModels(options: {
     );
 
     for (const m of candidates) {
+      clearRejection.run(providerId, m.modelId);
       const modalitiesJson = JSON.stringify(m.modalities);
       const capabilitiesJson = JSON.stringify({
         tools: m.capabilities.tools,

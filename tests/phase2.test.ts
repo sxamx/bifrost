@@ -634,9 +634,16 @@ describe('Phase 2 Backend Acceptance Tests (HU-06, HU-06b, HU-06c, HU-07, HU-09,
         assert.equal(paidModelState?.is_free, 0);
         assert.equal((await manual('POST', manualOnlyId)).status, 409);
         assert.equal((await manual('DELETE', manualOnlyId)).status, 200);
+        manualModelBecomesPaid = false;
+        const omittedSync = await app.request('/api/providers/openrouter/reload-models', {
+          method: 'POST',
+          headers: { Cookie: adminCookie },
+        });
+        assert.equal(omittedSync.status, 200);
+        assert.equal((await manual('POST', manualOnlyId)).status, 409);
         assert.equal((await manual('DELETE', discoveredId)).status, 200);
         const modelState = db.prepare('SELECT manual, active FROM models WHERE full_id = ?');
-        assert.equal(modelState.get('openrouter/' + manualOnlyId)?.active, 0);
+        assert.equal(modelState.get('openrouter/' + manualOnlyId), undefined);
         assert.equal(modelState.get('openrouter/' + discoveredId)?.active, 1);
         assert.equal(modelState.get('openrouter/' + discoveredId)?.manual, 0);
 
