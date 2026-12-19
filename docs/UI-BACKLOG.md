@@ -92,6 +92,10 @@ Prioridad media. `GET /api/routes/:id/executions?range=7d&limit=25` (solo admini
 `summary` cuenta solicitudes finalizadas del periodo (`requests, succeeded, failed, cancelled, quotaRejected, withFallback`). Cada ejecuci?n incluye `id, createdAt, durationMs, outcome, resolvedModelFullId, steps`. Los saltos se ordenan seg?n el recorrido e incluyen `nodeId, modelFullId, status, errorCategory` y, cuando se sigue una conexi?n, `matchedCondition`. En streaming, el estado HTTP del salto puede ser 200 aunque el resultado final sea error o cancelaci?n. El consumo permanece consultable por separado. El registro comienza con este cambio y solo contiene informaci?n operativa, sin datos de la cuenta ni contenido de la conversaci?n. Solo se registran solicitudes que llegan al motor de rutas. Un rechazo anterior en la autenticaci?n o cuota general queda fuera del registro. Los recorridos y su correlaci?n por solicitud son locales a la instancia y quedan fuera de los respaldos cifrados; estos conservan la atribuci?n de consumo por ruta y nodo.
 
 ---
+## Modelos manuales por proveedor
+
+Prioridad media. Para administradores, `POST /api/providers/:id/manual-models` agrega un identificador exacto con `{ modelId }` en proveedores con detección por API. `DELETE` sobre la misma URL con el mismo cuerpo retira el alta manual. Ambos devuelven `{ ok: true, fullId }`. La API marca los modelos manuales con `manual: true` en el catálogo y en el resultado de detección. Si el proveedor descubre el mismo ID, Bifrost mantiene una entrada y enriquece sus metadatos. Retirar el alta deja disponible el modelo si la detección vigente lo incluye. El alta es local y conserva el selector de salida y la visibilidad existentes. El administrador debe conocer las condiciones de los IDs ausentes. Si la API del proveedor reporta un ID que incumple las reglas gratuitas, se bloquea el alta con `409`. Una redetección desactiva el modelo manual si descubre que incumple esas reglas.
+---
 
 ## UI-FUTURO — Decisiones en standby (NO implementar sin diseñar antes con el dueño)
 

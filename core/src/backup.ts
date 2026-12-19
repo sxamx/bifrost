@@ -192,6 +192,8 @@ interface BackupModelRecord {
   upstream_created_at: number | null;
   active: number;
   disabled_by_admin?: number;
+  manual?: number;
+  detected?: number;
 }
 
 interface BackupUsageLogRecord {
@@ -385,6 +387,8 @@ const MODEL_KEYS = new Set([
   'upstream_created_at',
   'active',
   'disabled_by_admin',
+  'manual',
+  'detected',
 ]);
 
 const USAGE_LOG_KEYS = new Set([
@@ -1107,6 +1111,8 @@ function validateBackupJsonPayload(
       upstream_created_at: optInt(r, 'upstream_created_at', `models[${i}]`),
       active,
       disabled_by_admin: rawDisabledByAdmin,
+      manual: r.manual === undefined ? 0 : reqInt(r, 'manual', `models[${i}]`),
+      detected: r.detected === undefined ? Number(r.active) : reqInt(r, 'detected', `models[${i}]`),
     };
   });
 
@@ -1567,7 +1573,7 @@ export async function exportEncryptedBackup(
             .prepare(
               `SELECT full_id, provider_id, model_id, canonical_model_id, name,
                       context_length, max_output, modalities_json, capabilities_json,
-                      is_free, first_seen_at, upstream_created_at, active, disabled_by_admin
+                      is_free, first_seen_at, upstream_created_at, active, disabled_by_admin, manual, detected
                FROM models
                ORDER BY full_id ASC`,
             )
@@ -1597,6 +1603,9 @@ export async function exportEncryptedBackup(
               : Number(r.upstream_created_at),
           active: Number(r.active) === 1 ? 1 : 0,
           disabled_by_admin: Number(r.disabled_by_admin ?? 0) === 1 ? 1 : 0,
+          ...(Number(r.manual) === 1 || Number(r.detected) === -1
+            ? { manual: Number(r.manual), detected: Number(r.detected) }
+            : {}),
         }))
       : [];
 
@@ -2084,8 +2093,8 @@ export async function importEncryptedBackup(
       `INSERT INTO models (
          full_id, provider_id, model_id, canonical_model_id, name,
          context_length, max_output, modalities_json, capabilities_json,
-         is_free, first_seen_at, upstream_created_at, active, disabled_by_admin
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         is_free, first_seen_at, upstream_created_at, active, disabled_by_admin, manual, detected
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(full_id) DO UPDATE SET
          provider_id = excluded.provider_id,
          model_id = excluded.model_id,
@@ -2099,7 +2108,9 @@ export async function importEncryptedBackup(
          first_seen_at = excluded.first_seen_at,
          upstream_created_at = excluded.upstream_created_at,
          active = excluded.active,
-         disabled_by_admin = excluded.disabled_by_admin`,
+         disabled_by_admin = excluded.disabled_by_admin,
+         manual = excluded.manual,
+         detected = excluded.detected`,
     );
 
     let restoredModelsCount = 0;
@@ -2124,6 +2135,8 @@ export async function importEncryptedBackup(
         m.upstream_created_at,
         m.active,
         m.disabled_by_admin === 1 ? 1 : 0,
+        m.manual === 1 ? 1 : 0,
+        m.detected === -1 ? -1 : m.detected === 1 ? 1 : 0,
       );
       restoredModelsCount += 1;
     }

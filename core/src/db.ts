@@ -145,6 +145,12 @@ CREATE TABLE IF NOT EXISTS models (
 
 CREATE INDEX IF NOT EXISTS idx_models_provider_id ON models(provider_id);
 
+CREATE TABLE IF NOT EXISTS provider_model_rejections (
+  provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+  model_id TEXT NOT NULL,
+  PRIMARY KEY (provider_id, model_id)
+);
+
 -- Telemetría, uso, uptime y logs
 CREATE TABLE IF NOT EXISTS usage_logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -416,6 +422,13 @@ function ensureModelsColumns(db: DatabaseSync): void {
 
   if (!colNames.has('disabled_by_admin')) {
     db.exec(`ALTER TABLE models ADD COLUMN disabled_by_admin INTEGER NOT NULL DEFAULT 0;`);
+  }
+  if (!colNames.has('manual')) {
+    db.exec('ALTER TABLE models ADD COLUMN manual INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!colNames.has('detected')) {
+    db.exec('ALTER TABLE models ADD COLUMN detected INTEGER NOT NULL DEFAULT 1');
+    db.exec('UPDATE models SET detected = 0 WHERE active = 0');
   }
 }
 

@@ -67,6 +67,7 @@ export interface FormattedModelItem {
   available?: boolean;
   disabledByAdmin: boolean;
   hasCatalogInfo: boolean;
+  manual?: boolean;
   isVirtualRoute?: boolean;
   routeId?: string | null;
   routeSlug?: string | null;
@@ -484,6 +485,7 @@ export function formatModelRow(
     upstreamCreatedAt: validUpstreamCreated,
     active: Number(row.active ?? 1) === 1,
     disabledByAdmin,
+    ...(Number(row.manual) === 1 ? { manual: true } : {}),
     hasCatalogInfo: hasBaseCatalogInfo,
   };
 
@@ -642,6 +644,7 @@ export async function syncProviderModels(options: {
   }
 
   let candidates: NormalizedCandidateModel[] = [];
+  const rejectedIds = new Set<string>();
 
   if (manifest.modelsSource === 'static') {
     const snapshot =
@@ -832,7 +835,10 @@ export async function syncProviderModels(options: {
     for (const item of upstreamList) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
       const rec = item as Record<string, unknown>;
-      if (!matchesFreeRule(rec, manifest.freeRule)) continue;
+      if (!matchesFreeRule(rec, manifest.freeRule)) {
+        if (typeof rec.id === 'string' && rec.id.trim()) rejectedIds.add(rec.id.trim());
+        continue;
+      }
 
       const normalized = normalizeUpstreamApiModel(providerId, rec, snapshot);
       if (!seenFullIds.has(normalized.fullId)) {
@@ -849,11 +855,20 @@ export async function syncProviderModels(options: {
   db.exec('BEGIN IMMEDIATE');
   try {
     const existingRows = db
-      .prepare(`SELECT full_id, active, first_seen_at FROM models WHERE provider_id = ?`)
-      .all(providerId) as Array<{ full_id: string; active: number; first_seen_at: number }>;
+      .prepare(`SELECT full_id, model_id, active, manual, detected FROM models WHERE provider_id = ?`)
+      .all(providerId) as Array<{ full_id: string; model_id: string; active: number; manual: number; detected: number }>;
 
     const existingMap = new Map(existingRows.map((r) => [r.full_id, r]));
     const incomingFullIds = new Set(candidates.map((c) => c.fullId));
+    const clearRejection = db.prepare(
+      'DELETE FROM provider_model_rejections WHERE provider_id = ? AND model_id = ?',
+    );
+    const insertRejection = db.prepare(
+      'INSERT OR IGNORE INTO provider_model_rejections (provider_id, model_id) VALUES (?, ?)',
+    );
+    for (const modelId of rejectedIds) {
+      if (!incomingFullIds.has(`${providerId}/${modelId}`)) insertRejection.run(providerId, modelId);
+    }
 
     const insertStmt = db.prepare(
       `INSERT INTO models (
@@ -874,11 +889,13 @@ export async function syncProviderModels(options: {
            capabilities_json = ?,
            is_free = 1,
            upstream_created_at = COALESCE(?, upstream_created_at),
-           active = 1
+           active = 1,
+           detected = 1
        WHERE full_id = ?`,
     );
 
     for (const m of candidates) {
+      clearRejection.run(providerId, m.modelId);
       const modalitiesJson = JSON.stringify(m.modalities);
       const capabilitiesJson = JSON.stringify({
         tools: m.capabilities.tools,
@@ -930,12 +947,27 @@ export async function syncProviderModels(options: {
       `SELECT 1 AS assigned FROM user_model_access WHERE model_full_id = ? LIMIT 1`,
     );
     const deactivateStmt = db.prepare(
-      `UPDATE models SET active = 0, is_free = 0 WHERE full_id = ?`,
+      `UPDATE models SET active = 0, is_free = 0, detected = 0 WHERE full_id = ?`,
     );
     const deleteUnusedStmt = db.prepare(`DELETE FROM models WHERE full_id = ?`);
 
+    let retainedManualCount = 0;
+    const rejectManualStmt = db.prepare(
+      'UPDATE models SET active = 0, is_free = 0, detected = -1 WHERE full_id = ?',
+    );
+    const clearDetectedStmt = db.prepare('UPDATE models SET detected = 0 WHERE full_id = ?');
     for (const [fullId, prev] of existingMap.entries()) {
       if (incomingFullIds.has(fullId)) continue;
+      if (prev.manual === 1) {
+        if (rejectedIds.has(prev.model_id) || prev.detected === -1) {
+          if (prev.active === 1) removedCount++;
+          rejectManualStmt.run(fullId);
+        } else {
+          if (prev.active === 1) retainedManualCount++;
+          clearDetectedStmt.run(fullId);
+        }
+        continue;
+      }
 
       if (Number(prev.active) === 1) {
         removedCount++;
@@ -968,7 +1000,7 @@ export async function syncProviderModels(options: {
         addedCount,
         updatedCount,
         removedCount,
-        totalActive: candidates.length,
+        totalActive: candidates.length + retainedManualCount,
       },
       nowSec,
     );

@@ -80,6 +80,7 @@ describe('Phase 1 Backend Acceptance Tests', () => {
           'playground_chats',
           'playground_messages',
           'provider_keys',
+          'provider_model_rejections',
           'providers',
           'quota_calibration_snapshots',
           'route_executions',
