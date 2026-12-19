@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../api';
 import { copyTextToClipboard } from '../clipboard';
 import type {
@@ -10,6 +10,7 @@ import type {
   ProviderSummary,
 } from '../types';
 import { InfoTip } from './InfoTip';
+import { NodeUpdateStatus, type NodeUpdateView } from './NodeUpdateStatus';
 
 interface NodesTabProps {
   nodes: ExitNodeItem[];
@@ -117,6 +118,14 @@ export const NodesTab: React.FC<NodesTabProps> = ({
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, ExitNodeTestResult>>({});
   const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [updates, setUpdates] = useState<Record<string, NodeUpdateView>>({});
+  const activeUpdate = useRef<string | null>(null);
+  const activeTest = useRef<string | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  function setUpdate(id: string, value: NodeUpdateView) {
+    if (mounted.current) setUpdates(prev => ({ ...prev, [id]: value }));
+  }
   const [nodeToDelete, setNodeToDelete] = useState<ExitNodeItem | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
@@ -152,11 +161,30 @@ export const NodesTab: React.FC<NodesTabProps> = ({
   }, [nodes, providers]);
 
   async function handleTestNode(node: ExitNodeItem) {
+    if (activeTest.current || activeUpdate.current === node.id) return;
+    activeTest.current = node.id;
     setErrorBanner(null);
     setTestingId(node.id);
     try {
       const res = await api.testNode(node.id);
       setTestResults((prev) => ({ ...prev, [node.id]: res }));
+      if (res.updatePhase && res.updatePhase !== 'idle') {
+        setUpdates(prev => ({ ...prev, [node.id]: { ...prev[node.id], phase: res.updatePhase!, message: res.updateMessage } }));
+      } else if (res.ok) {
+        const refreshed = await api.getNodes();
+        const current = refreshed.find(item => item.id === node.id);
+        setUpdates(prev => {
+          const update = prev[node.id];
+          if (!update || update.phase === 'complete' || update.phase === 'error') return prev;
+          const confirmed = Boolean(current?.commit && update.newCommit && current.commit === update.newCommit);
+          return { ...prev, [node.id]: {
+            phase: confirmed ? 'complete' : 'unknown',
+            message: confirmed ? 'El nodo volvió a responder con la nueva revisión.' : 'El nodo responde. Comprueba la revisión instalada.',
+            previousCommit: update.previousCommit,
+            newCommit: update.newCommit,
+          } };
+        });
+      }
       await onNodesChanged();
     } catch (err) {
       setTestResults((prev) => ({
@@ -169,38 +197,53 @@ export const NodesTab: React.FC<NodesTabProps> = ({
         },
       }));
     } finally {
+      activeTest.current = null;
       setTestingId(null);
     }
   }
 
   async function handleUpdateNode(node: ExitNodeItem) {
+    if (activeUpdate.current || activeTest.current === node.id) return;
+    activeUpdate.current = node.id;
+    setUpdatingId(node.id);
     setErrorBanner(null);
     setBanner(null);
-    setUpdatingId(node.id);
+    setUpdate(node.id, { phase: 'requesting', message: 'Esperando la respuesta del agente…' });
     try {
-      const res = await api.updateNode(node.id);
-      if (res.upToDate) {
-        setBanner(
-          res.message || `El nodo «${node.name}» ya está al día con la última versión.`
-        );
+      const result = await api.updateNode(node.id);
+      const revision = { previousCommit: result.previousCommit, newCommit: result.newCommit };
+      if (result.ok && result.restarting) {
+        setUpdate(node.id, {
+          phase: 'restarting',
+          message: [result.message, 'Usa Probar cuando el nodo haya terminado de reiniciarse.'].filter(Boolean).join(' '),
+          ...revision,
+        });
       } else {
-        setBanner(
-          res.message ||
-            `Actualización enviada al nodo «${node.name}». El agente se reiniciará en unos segundos.`
-        );
+        setUpdate(node.id, {
+          phase: result.ok ? 'complete' : 'error',
+          message: result.message,
+          ...revision,
+        });
       }
-      await onNodesChanged();
     } catch (err) {
-      setErrorBanner(
-        err instanceof ApiError
-          ? err.message
-          : `No se pudo iniciar la actualización del nodo «${node.name}».`
-      );
+      const message = err instanceof Error ? err.message : 'No se pudo actualizar el nodo.';
+      const data = err instanceof ApiError ? err.data : {};
+      const diagnostic = {
+        code: typeof data.code === 'string' ? data.code : undefined,
+        stage: typeof data.stage === 'string' ? data.stage : undefined,
+        hint: typeof data.hint === 'string' ? data.hint : undefined,
+        recoveryCommand: typeof data.recoveryCommand === 'string' ? data.recoveryCommand : undefined,
+        details: typeof data.details === 'string' ? data.details : undefined,
+      };
+      setUpdate(node.id, { phase: diagnostic.code === 'timeout' || diagnostic.code === 'update_in_progress' ? 'unknown' : 'error', message, diagnostic });
     } finally {
-      setUpdatingId(null);
+      activeUpdate.current = null;
+      if (mounted.current) {
+        setUpdatingId(null);
+        try { await onNodesChanged(); } catch { /* Keep the reported update result. */ }
+      }
     }
   }
-
   async function handleCreateNode(e: React.FormEvent) {
     e.preventDefault();
     setFormError(null);
@@ -491,7 +534,7 @@ export const NodesTab: React.FC<NodesTabProps> = ({
                       </span>
                     </div>
 
-                    <div
+                    <div className="node-actions"
                       style={{
                         display: 'inline-flex',
                         alignItems: 'center',
@@ -502,7 +545,7 @@ export const NodesTab: React.FC<NodesTabProps> = ({
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
-                        disabled={testingId === node.id}
+                        disabled={testingId !== null || updatingId === node.id}
                         onClick={() => void handleTestNode(node)}
                       >
                         {testingId === node.id ? 'Probando…' : 'Probar'}
@@ -511,18 +554,18 @@ export const NodesTab: React.FC<NodesTabProps> = ({
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
-                          disabled={updatingId === node.id}
+                          disabled={updatingId !== null || testingId === node.id}
                           onClick={() => void handleUpdateNode(node)}
                         >
                           {updatingId === node.id ? 'Actualizando…' : 'Actualizar nodo'}
                         </button>
                       ) : node.updateAvailable === false ? (
-                        <span className="meta-tag verified">Al día</span>
+                        <span className="node-current-label">Al día</span>
                       ) : (
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
-                          disabled={updatingId === node.id}
+                          disabled={updatingId !== null || testingId === node.id}
                           onClick={() => void handleUpdateNode(node)}
                           title="Versión del nodo no reportada aún"
                         >
@@ -532,7 +575,7 @@ export const NodesTab: React.FC<NodesTabProps> = ({
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
-                        disabled={rotatingId === node.id}
+                        disabled={rotatingId === node.id || updatingId === node.id}
                         onClick={() => void handleRotateToken(node)}
                       >
                         {rotatingId === node.id ? 'Rotando…' : 'Rotar token'}
@@ -540,25 +583,15 @@ export const NodesTab: React.FC<NodesTabProps> = ({
                       <button
                         type="button"
                         className="btn btn-danger btn-sm"
-                        onClick={() => setNodeToDelete(node)}
+                        disabled={updatingId === node.id} onClick={() => setNodeToDelete(node)}
                       >
                         Quitar
                       </button>
                     </div>
                   </div>
 
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 12,
-                      flexWrap: 'wrap',
-                      fontSize: '0.8rem',
-                      color: 'var(--sub)',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
+                  <div className="node-metadata">
+                    <div className="node-metadata-main">
                       <span>
                         Heartbeat:{' '}
                         <strong style={{ color: 'var(--fg)' }}>
@@ -590,9 +623,10 @@ export const NodesTab: React.FC<NodesTabProps> = ({
                         );
                       })() : null}
                     </div>
+                    <div className="node-metadata-result"><span className="node-revision">Revisión: <code className="mono" title={node.commit ?? undefined}>{node.commit?.slice(0, 8) || 'Desconocida'}</code></span>
                     {testResults[node.id] ? (
                       <span
-                        className="mono"
+                        className="mono node-test-result"
                         style={{
                           fontSize: '0.76rem',
                           color: testResults[node.id].ok ? 'var(--ok)' : 'var(--err)',
@@ -604,6 +638,8 @@ export const NodesTab: React.FC<NodesTabProps> = ({
                       </span>
                     ) : null}
                   </div>
+                  </div>
+                  {updates[node.id] && <NodeUpdateStatus update={updates[node.id]} />}
                 </div>
               );
             })}

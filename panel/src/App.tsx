@@ -10,6 +10,7 @@ import { LoginScreen } from './components/LoginScreen';
 import { LogsTab } from './components/LogsTab';
 import { MetricsTab } from './components/MetricsTab';
 import { ModelsTab } from './components/ModelsTab';
+import { DocsTab } from './components/DocsTab';
 import { NodesTab } from './components/NodesTab';
 import { OverviewTab } from './components/OverviewTab';
 import { PlaygroundTab } from './components/PlaygroundTab';
@@ -26,7 +27,7 @@ import type {
   ProviderSummary,
 } from './types';
 
-type ActiveTab = ExistingActiveTab | 'routes';
+type ActiveTab = ExistingActiveTab | 'routes' | 'docs';
 type BootStage = 'loading' | 'error' | 'setup' | 'invite' | 'login' | 'authenticated';
 type PaletteKey = 'obsidian' | 'stone' | 'nordic';
 type ThemeMode = 'dark' | 'light';
@@ -111,6 +112,7 @@ function renderTabIcon(tab: ActiveTab): React.ReactNode {
           <path d="M7.5 12h4m0 0 5-7m-5 7 5 7" />
         </svg>
       );
+    case 'docs': return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="M4 4h6a2 2 0 0 1 2 2v14a3 3 0 0 0-3-3H4zM20 4h-6a2 2 0 0 0-2 2v14a3 3 0 0 1 3-3h5z"/></svg>;
     case 'playground':
       return (
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
@@ -655,6 +657,7 @@ export const App: React.FC = () => {
       },
       { id: 'compare', label: 'Comparador' },
       { id: 'playground', label: 'Playground' },
+      { id: 'docs', label: 'Documentación' },
       { id: 'metrics', label: 'Métricas' },
       { id: 'keys', label: 'API Keys', pill: effectiveKeysCount > 0 ? effectiveKeysCount : 'sk-bf' },
     ],
@@ -1027,6 +1030,7 @@ export const App: React.FC = () => {
       {/* MAIN WORKSPACE */}
       <main className="main-container">
         {activeTab === 'routes' && isAdmin ? <RoutesTab onDirtyChange={handleRouteDirtyChange} /> : null}
+        {activeTab === 'docs' ? <DocsTab admin={isAdmin} /> : null}
         {activeTab === 'overview' ? (
           <OverviewTab
             key={`overview-${workspaceVersion}`}
