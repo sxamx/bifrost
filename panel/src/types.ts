@@ -805,6 +805,7 @@ export interface ProviderKeyItem {
 }
 
 export interface ProviderModelItem {
+  manual?: boolean;
   fullId: string;
   providerId: string;
   providerName?: string;

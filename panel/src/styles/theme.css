@@ -5435,3 +5435,14 @@ select.input {
 .route-statistics-execution code { overflow-wrap: anywhere; }
 .route-statistics-execution summary code { margin-inline-start: 8px; }
 .route-statistics-pagination { display: flex; flex-wrap: wrap; gap: 8px; }
+.manual-model-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.manual-model-control .input {
+  flex: 1 1 220px;
+  min-width: 0;
+}

@@ -1011,6 +1011,7 @@ function normalizeProviderModel(raw: unknown): ProviderModelItem {
     active: r.active !== undefined ? Boolean(r.active) : true,
     available: r.available !== undefined ? Boolean(r.available) : undefined,
     disabledByAdmin: Boolean(r.disabledByAdmin ?? r.disabled_by_admin ?? false),
+    ...(r.manual === true ? { manual: true } : {}),
     hasCatalogInfo:
       r.hasCatalogInfo !== undefined
         ? Boolean(r.hasCatalogInfo)
@@ -2807,6 +2808,17 @@ export const api = {
     return request<{ ok: boolean }>(`/api/providers/${encodeURIComponent(providerId)}`, {
       method: 'DELETE',
     });
+  },
+
+  setManualProviderModel(
+    providerId: string,
+    modelId: string,
+    operation: 'add' | 'remove',
+  ): Promise<{ ok: true; fullId: string }> {
+    return request<{ ok: true; fullId: string }>(
+      `/api/providers/${encodeURIComponent(providerId)}/manual-models`,
+      { method: operation === 'add' ? 'POST' : 'DELETE', body: JSON.stringify({ modelId }) },
+    );
   },
 
   async detectProviderModels(
