@@ -1,4 +1,5 @@
 import { getRetentionPolicy, parseRetentionPolicy, previewRetention, setRetentionPolicy } from './retention.js';
+import { getContextSummary } from './playground-context-summary.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -4948,8 +4949,22 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
   app.get('/api/playground/chats/:id', (c) => {
     const user = c.get('user');
     try {
-      const detail = getPlaygroundChatDetail(db, masterKey, user.id, c.req.param('id'));
-      return c.json(detail);
+      const chatId = c.req.param('id');
+      const detail = getPlaygroundChatDetail(db, masterKey, user.id, chatId);
+      const summary = getContextSummary(db, masterKey, user.id, chatId)?.summary;
+      const omittedMessages = db.prepare(
+        'SELECT context_omitted_messages FROM playground_chats WHERE id = ? AND user_id = ?',
+      ).get(chatId, user.id)?.context_omitted_messages;
+      return c.json({
+        ...detail,
+        ...(typeof omittedMessages === 'number' && omittedMessages > 0
+          ? { contextOmittedMessages: omittedMessages }
+          : {}),
+        ...(summary ? { contextSummary: {
+          text: summary.text,
+          coveredMessages: summary.coveredMessages,
+        } } : {}),
+      });
     } catch (err) {
       if (err instanceof PlaygroundHistoryError) {
         return c.json({ error: err.message }, err.status);
