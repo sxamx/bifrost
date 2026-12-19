@@ -83,6 +83,7 @@ describe('Phase 1 Backend Acceptance Tests', () => {
           'provider_model_rejections',
           'providers',
           'quota_calibration_snapshots',
+          'route_executions',
           'routing_flows',
           'sessions',
           'system_logs',

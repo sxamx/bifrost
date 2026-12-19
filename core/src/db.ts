@@ -271,6 +271,19 @@ CREATE TABLE IF NOT EXISTS routing_flows (
 );
 
 CREATE INDEX IF NOT EXISTS idx_routing_flows_enabled ON routing_flows(enabled);
+
+CREATE TABLE IF NOT EXISTS route_executions (
+  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  route_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  outcome TEXT NOT NULL CHECK (outcome IN ('ok', 'error', 'cancelled', 'quota_rejected')),
+  resolved_model_full_id TEXT,
+  steps_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_route_executions_route_created
+  ON route_executions(route_id, created_at);
 `;
 
 function ensureNodesColumns(db: DatabaseSync): void {
@@ -439,7 +452,22 @@ function ensureUsageLogsColumns(db: DatabaseSync): void {
   if (!colNames.has('internal_api_key_id')) {
     db.exec(`ALTER TABLE usage_logs ADD COLUMN internal_api_key_id TEXT;`);
   }
-  db.exec(`CREATE INDEX IF NOT EXISTS idx_usage_internal_key ON usage_logs(internal_api_key_id);`);
+  if (!colNames.has('route_id')) {
+    db.exec('ALTER TABLE usage_logs ADD COLUMN route_id TEXT');
+  }
+  if (!colNames.has('route_node_id')) {
+    db.exec('ALTER TABLE usage_logs ADD COLUMN route_node_id TEXT');
+  }
+  if (!colNames.has('route_execution_id')) {
+    db.exec('ALTER TABLE usage_logs ADD COLUMN route_execution_id TEXT');
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_usage_route_execution ON usage_logs(route_execution_id)
+      WHERE route_execution_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_usage_internal_key ON usage_logs(internal_api_key_id);
+    CREATE INDEX IF NOT EXISTS idx_usage_route_created ON usage_logs(route_id, created_at)
+      WHERE route_id IS NOT NULL;
+  `);
 }
 
 export const OFFICIAL_MARKETPLACE_SOURCE_ID = 'official';

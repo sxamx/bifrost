@@ -12,6 +12,7 @@ import {
   utcStartOfDaySec,
 } from './stats.js';
 import type {
+  ActivityRange,
   LatencyBucket,
   LatencyMetricsOptions,
   LatencyMetricsResult,
@@ -663,6 +664,117 @@ export function getProviderErrorRates7d(
     fromDate: formatUtcDate(startDaySec),
     toDate: formatUtcDate(todayStartSec),
     providers,
+  };
+}
+
+type RouteUsageTotals = {
+  usageRecords: number;
+  errorRecords: number;
+  promptTokens: number;
+  completionTokens: number;
+  reasoningTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+};
+
+export function getRouteUsage(
+  db: DatabaseSync,
+  routeId: string,
+  range: ActivityRange,
+  nowSec: number,
+) {
+  const { rangeStartSec, rangeEndSec } = buildTimeBuckets(nowSec, range);
+  const rows = db.prepare(
+    `SELECT route_node_id AS nodeId, model_full_id AS modelFullId,
+            COUNT(*) AS usageRecords,
+            SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS errorRecords,
+            AVG(CASE WHEN status IN ('ok', 'resumed') AND ttft_ms > 0
+                     THEN ttft_ms END) AS avgTtftMs,
+            AVG(CASE WHEN status IN ('ok', 'resumed') AND tokens_per_sec > 0
+                     THEN tokens_per_sec END) AS avgTokensPerSec,
+            SUM(prompt_tokens) AS promptTokens, SUM(completion_tokens) AS completionTokens,
+            SUM(reasoning_tokens) AS reasoningTokens, SUM(cached_tokens) AS cachedTokens,
+            SUM(prompt_tokens + completion_tokens + reasoning_tokens) AS totalTokens
+     FROM usage_logs
+     WHERE route_id = ? AND created_at >= ? AND created_at <= ?
+     GROUP BY route_node_id, model_full_id
+     ORDER BY route_node_id, model_full_id`,
+  ).all(routeId, rangeStartSec, rangeEndSec) as Array<
+    RouteUsageTotals & {
+      nodeId: string | null;
+      modelFullId: string;
+      avgTtftMs: number | null;
+      avgTokensPerSec: number | null;
+    }
+  >;
+  const totals: RouteUsageTotals = {
+    usageRecords: 0,
+    errorRecords: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    reasoningTokens: 0,
+    cachedTokens: 0,
+    totalTokens: 0,
+  };
+  for (const node of rows) {
+    totals.usageRecords += node.usageRecords;
+    totals.errorRecords += node.errorRecords;
+    totals.promptTokens += node.promptTokens;
+    totals.completionTokens += node.completionTokens;
+    totals.reasoningTokens += node.reasoningTokens;
+    totals.cachedTokens += node.cachedTokens;
+    totals.totalTokens += node.totalTokens;
+  }
+  const nodes = rows.map((node) => ({
+    ...node,
+    tokenSharePct: totals.totalTokens > 0 ? (node.totalTokens / totals.totalTokens) * 100 : null,
+  }));
+  return { routeId, range, rangeStartSec, rangeEndSec, totals, nodes };
+}
+
+export function getRouteExecutions(
+  db: DatabaseSync,
+  routeId: string,
+  range: ActivityRange,
+  nowSec: number,
+  limit: number,
+  before: number | null,
+) {
+  const { rangeStartSec, rangeEndSec } = buildTimeBuckets(nowSec, range);
+  const summary = db.prepare(`
+    SELECT COUNT(*) AS requests,
+           COUNT(CASE WHEN outcome = 'ok' THEN 1 END) AS succeeded,
+           COUNT(CASE WHEN outcome = 'error' THEN 1 END) AS failed,
+           COUNT(CASE WHEN outcome = 'cancelled' THEN 1 END) AS cancelled,
+           COUNT(CASE WHEN outcome = 'quota_rejected' THEN 1 END) AS quotaRejected,
+           COUNT(CASE WHEN json_array_length(steps_json) > 1 THEN 1 END) AS withFallback
+    FROM route_executions
+    WHERE route_id = ? AND created_at BETWEEN ? AND ?
+  `).get(routeId, rangeStartSec, rangeEndSec);
+  const rows = db.prepare(`
+    SELECT sequence, id, created_at, duration_ms, outcome, resolved_model_full_id, steps_json
+    FROM route_executions
+    WHERE route_id = ? AND created_at BETWEEN ? AND ?
+      AND sequence < ?
+    ORDER BY sequence DESC
+    LIMIT ?
+  `).all(routeId, rangeStartSec, rangeEndSec, before ?? Number.MAX_SAFE_INTEGER, limit + 1);
+  const page = rows.slice(0, limit);
+  return {
+    routeId,
+    range,
+    rangeStartSec,
+    rangeEndSec,
+    summary,
+    executions: page.map((row) => ({
+      id: row.id,
+      createdAt: row.created_at,
+      durationMs: row.duration_ms,
+      outcome: row.outcome,
+      resolvedModelFullId: row.resolved_model_full_id,
+      steps: JSON.parse(String(row.steps_json)) as unknown,
+    })),
+    nextBefore: rows.length > limit ? Number(page.at(-1)?.sequence) : null,
   };
 }
 

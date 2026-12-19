@@ -58,6 +58,8 @@ import {
   getSpeedAndCacheMetrics,
   getSummaryMetrics,
   getTokenActivity,
+  getRouteUsage,
+  getRouteExecutions,
   getUptime60Days,
   querySystemLogs,
   round2,
@@ -4624,6 +4626,43 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
       return c.json({ error: `Routing flow "${idOrSlug}" not found.` }, 404);
     }
     return c.json({ route });
+  });
+
+  app.get('/api/routes/:id/usage', (c) => {
+    if (c.get('user').role !== 'admin') {
+      return c.json({ error: 'Administrator privileges required.' }, 403);
+    }
+    const range = (c.req.query('range') ?? '7d').trim();
+    if (!VALID_METRICS_RANGES.has(range)) {
+      return c.json({ error: 'Invalid range parameter. Expected one of: today, 24h, 7d, 30d.' }, 400);
+    }
+    const route = getRoutingFlowByIdOrSlug(db, c.req.param('id'));
+    if (!route) {
+      return c.json({ error: 'Routing flow not found.' }, 404);
+    }
+    return c.json(getRouteUsage(db, route.id, range as ActivityRange, nowSeconds()));
+  });
+
+  app.get('/api/routes/:id/executions', (c) => {
+    if (c.get('user').role !== 'admin') {
+      return c.json({ error: 'Administrator privileges required.' }, 403);
+    }
+    const range = (c.req.query('range') ?? '7d').trim();
+    if (!VALID_METRICS_RANGES.has(range)) {
+      return c.json({ error: 'Invalid range parameter. Expected one of: today, 24h, 7d, 30d.' }, 400);
+    }
+    const limit = Number(c.req.query('limit') ?? 25);
+    const rawBefore = c.req.query('before');
+    const before = rawBefore === undefined ? null : Number(rawBefore);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 ||
+        (before !== null && (!Number.isSafeInteger(before) || before < 1))) {
+      return c.json({ error: 'Invalid pagination parameters.' }, 400);
+    }
+    const route = getRoutingFlowByIdOrSlug(db, c.req.param('id'));
+    if (!route) {
+      return c.json({ error: 'Routing flow not found.' }, 404);
+    }
+    return c.json(getRouteExecutions(db, route.id, range as ActivityRange, nowSeconds(), limit, before));
   });
 
   app.post('/api/routes', async (c) => {

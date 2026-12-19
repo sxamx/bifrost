@@ -307,6 +307,8 @@ describe('Phase 2 Backend (Issue #129) — Conditional Routing Flows (`route/<sl
       for (const [method, path] of [
         ['GET', '/api/routes'],
         ['GET', '/api/routes/missing'],
+        ['GET', '/api/routes/missing/usage'],
+        ['GET', '/api/routes/missing/executions'],
         ['POST', '/api/routes'],
         ['PUT', '/api/routes/missing'],
         ['DELETE', '/api/routes/missing'],
@@ -324,6 +326,8 @@ describe('Phase 2 Backend (Issue #129) — Conditional Routing Flows (`route/<sl
       for (const [method, path] of [
         ['GET', '/api/routes'],
         ['GET', '/api/routes/missing'],
+        ['GET', '/api/routes/missing/usage'],
+        ['GET', '/api/routes/missing/executions'],
         ['POST', '/api/routes'],
         ['PUT', '/api/routes/missing'],
         ['DELETE', '/api/routes/missing'],
@@ -855,6 +859,44 @@ describe('Phase 2 Backend (Issue #129) — Conditional Routing Flows (`route/<sl
       assert.equal(resRL.headers.get('x-bifrost-resolved-model'), 'prov-b/model-b');
       assert.equal(resRL.headers.get('x-bifrost-route-hops'), '2');
 
+      const usageRes = await fx.app.request('/api/routes/branch-flow/usage?range=today', {
+        headers: { Cookie: fx.adminCookie },
+      });
+      assert.equal(usageRes.status, 200);
+      const usage = (await usageRes.json()) as {
+        totals: { completionTokens: number };
+        nodes: Array<{ nodeId: string; modelFullId: string; completionTokens: number }>;
+      };
+      assert.ok(usage.totals.completionTokens > 0);
+      assert.ok(usage.nodes.some((node) =>
+        node.modelFullId === 'prov-b/model-b' && node.nodeId === 'nB' && node.completionTokens > 0,
+      ));
+
+      const executionRes = await fx.app.request('/api/routes/branch-flow/executions', {
+        headers: { Cookie: fx.adminCookie },
+      });
+      assert.equal(executionRes.status, 200);
+      const execution = (await executionRes.json()) as {
+        summary: { requests: number; succeeded: number; failed: number; withFallback: number };
+        executions: Array<{
+          id: string;
+          outcome: string;
+          resolvedModelFullId: string;
+          steps: Array<{ nodeId: string; errorCategory: string | null; matchedCondition?: string }>;
+        }>;
+      };
+      assert.equal(execution.summary.requests, 1);
+      assert.equal(execution.summary.succeeded, 1);
+      assert.equal(execution.summary.failed, 0);
+      assert.equal(execution.summary.withFallback, 1);
+      const [run] = execution.executions;
+      assert.ok(run);
+      assert.equal(run.resolvedModelFullId, 'prov-b/model-b');
+      assert.deepEqual(run.steps.map((step) => step.nodeId), ['nA', 'nB']);
+      assert.equal(run.steps[0]?.matchedCondition, 'on_rate_limit');
+      assert.equal(run.steps[1]?.errorCategory, null);
+      assert.ok(fx.db.prepare('SELECT id FROM usage_logs WHERE route_execution_id = ?').get(run.id));
+
       // Case B: modality_not_supported -> on_modality_unsupported -> C
       resetKeys();
       scenario = 'modality';
@@ -987,6 +1029,7 @@ describe('Phase 2 Backend (Issue #129) — Conditional Routing Flows (`route/<sl
       const bodyExhausted = (await resExhausted.json()) as { error: { code: string; type: string } };
       assert.equal(bodyExhausted.error.type, 'quota_exceeded');
       assert.equal(upstreamCalls.length, 0, 'Exhausted guest must trigger 0 upstream calls');
+      assert.equal(fx.db.prepare('SELECT COUNT(*) AS count FROM route_executions').get()?.count, 0);
 
       // Case 5b: Guest with 10 tokens remaining on strict quota sends a 100-token prompt (triggers hop-level 429)
       const strictGuest = await fx.createGuest({
@@ -1011,6 +1054,11 @@ describe('Phase 2 Backend (Issue #129) — Conditional Routing Flows (`route/<sl
       assert.equal(resStrict.headers.get('x-bifrost-route'), 'quota-guard-flow');
       assert.equal(resStrict.headers.get('x-bifrost-route-hops'), '1');
       assert.equal(upstreamCalls.length, 0, 'Strict quota breach on hop 1 must NOT jump to node B');
+      const rejected = fx.db.prepare('SELECT outcome, steps_json FROM route_executions').get();
+      assert.equal(rejected?.outcome, 'quota_rejected');
+      const rejectedSteps = JSON.parse(String(rejected?.steps_json)) as Array<{ status: number }>;
+      assert.equal(rejectedSteps.length, 1);
+      assert.equal(rejectedSteps[0]?.status, 429);
     } finally {
       fx.db.close();
     }
@@ -1118,6 +1166,16 @@ describe('Phase 2 Backend (Issue #129) — Conditional Routing Flows (`route/<sl
       assert.equal(resMid.headers.get('x-bifrost-route-hops'), '1');
       const bodyMid = await resMid.text();
       assert.ok(bodyMid.includes('Partial token '));
+      const interrupted = fx.db.prepare(
+        'SELECT outcome, steps_json FROM route_executions ORDER BY sequence DESC LIMIT 1',
+      ).get();
+      assert.equal(interrupted?.outcome, 'error');
+      const interruptedSteps = JSON.parse(String(interrupted?.steps_json)) as Array<{
+        status: number;
+        errorCategory: string;
+      }>;
+      assert.equal(interruptedSteps[0]?.status, 200);
+      assert.equal(interruptedSteps[0]?.errorCategory, 'stream_error');
       assert.equal(
         upstreamHits.some((u) => !u.includes('prov-a.example.test')),
         false,
@@ -1185,6 +1243,50 @@ describe('Phase 2 Backend (Issue #129) — Conditional Routing Flows (`route/<sl
       const bufJson = (await bufRes.json()) as { content: string };
       assert.equal(bufJson.content, 'Playground JSON via B');
 
+      for (const model of ['prov-b/model-b', 'route/pg-flow-two']) {
+        if (model.startsWith('route/')) {
+          const secondRoute = await fx.app.request('/api/routes', {
+            method: 'POST',
+            headers: { Cookie: fx.adminCookie, 'Content-Type': 'application/json' },
+            body: JSON.stringify(buildBranchingRoutePayload('pg-flow-two')),
+          });
+          assert.equal(secondRoute.status, 201);
+          fx.db.prepare("UPDATE provider_keys SET status = 'active', ratelimit_reset_at = NULL").run();
+        }
+        const response = await fx.app.request('/api/playground/chat', {
+          method: 'POST',
+          headers: { Cookie: fx.adminCookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model,
+            messages: [{ role: 'user', content: 'hello buffered' }],
+            stream: false,
+          }),
+        });
+        assert.equal(response.status, 200);
+        await response.json();
+      }
+
+      for (const slug of ['pg-flow', 'pg-flow-two']) {
+        const response = await fx.app.request(`/api/routes/${slug}/usage`, {
+          headers: { Cookie: fx.adminCookie },
+        });
+        assert.equal(response.status, 200);
+        const usage = (await response.json()) as {
+          totals: { promptTokens: number; completionTokens: number; totalTokens: number };
+          nodes: Array<{
+            modelFullId: string;
+            tokenSharePct: number | null;
+            avgTokensPerSec: number | null;
+          }>;
+        };
+        assert.equal(usage.totals.promptTokens, 12);
+        assert.equal(usage.totals.completionTokens, 6);
+        assert.equal(usage.totals.totalTokens, 18);
+        const model = usage.nodes.find((node) => node.modelFullId === 'prov-b/model-b');
+        assert.equal(model?.tokenSharePct, 100);
+        assert.ok(model?.avgTokensPerSec && model.avgTokensPerSec > 0);
+      }
+
       // Streaming playground chat
       fx.db.prepare(`UPDATE provider_keys SET status = 'active', ratelimit_reset_at = NULL`).run();
       const sseRes = await fx.app.request('/api/playground/chat', {
@@ -1207,6 +1309,29 @@ describe('Phase 2 Backend (Issue #129) — Conditional Routing Flows (`route/<sl
       const sseText = await sseRes.text();
       assert.ok(sseText.includes('Playground SSE via B'));
       assert.ok(sseText.includes('bifrost.playground.metrics'));
+
+      const firstPage = await fx.app.request('/api/routes/pg-flow/executions?limit=1', {
+        headers: { Cookie: fx.adminCookie },
+      });
+      assert.equal(firstPage.status, 200);
+      const first = (await firstPage.json()) as {
+        summary: { requests: number; succeeded: number };
+        executions: Array<{ id: string; outcome: string }>;
+        nextBefore: number | null;
+      };
+      assert.equal(first.summary.requests, 2);
+      assert.equal(first.summary.succeeded, 2);
+      assert.equal(first.executions[0]?.outcome, 'ok');
+      assert.ok(first.nextBefore);
+      const secondPage = await fx.app.request(
+        '/api/routes/pg-flow/executions?limit=1&before=' + first.nextBefore,
+        { headers: { Cookie: fx.adminCookie } },
+      );
+      assert.equal(secondPage.status, 200);
+      const second = (await secondPage.json()) as typeof first;
+      assert.equal(second.nextBefore, null);
+      assert.notEqual(second.executions[0]?.id, first.executions[0]?.id);
+
     } finally {
       fx.db.close();
     }
