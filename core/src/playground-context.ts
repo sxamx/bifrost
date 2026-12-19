@@ -1,7 +1,7 @@
 import { estimateMessagesPromptTokens } from './router.js';
 
 export type ContextRequest = {
-  action: 'preview' | 'trim' | 'compact' | 'compact-only';
+  action: 'preview' | 'trim' | 'compact' | 'compact-only' | 'reuse';
   triggerPct: number;
   targetPct: number;
   omitTurns: number | null;
@@ -10,7 +10,7 @@ export type ContextRequest = {
 export function parseContextRequest(raw: unknown): ContextRequest | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const { action, triggerPct = 85, targetPct = 65, omitTurns = null } = raw as Record<string, unknown>;
-  if ((action !== 'preview' && action !== 'trim' && action !== 'compact' && action !== 'compact-only') ||
+  if ((action !== 'preview' && action !== 'trim' && action !== 'compact' && action !== 'compact-only' && action !== 'reuse') ||
       typeof triggerPct !== 'number' || !Number.isInteger(triggerPct) || triggerPct > 100 ||
       typeof targetPct !== 'number' || !Number.isInteger(targetPct) ||
       targetPct < 1 || targetPct >= triggerPct ||

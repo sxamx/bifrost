@@ -155,7 +155,8 @@ describe('Phase 1 Backend (Issue #127) — Playground Multimodal & Modality Erro
       fix.db.prepare('UPDATE models SET context_length = 4096 WHERE full_id = ?').run(fix.modelFullId);
       const headers = { Cookie: fix.adminCookie, 'Content-Type': 'application/json' };
       const create = await fix.app.request('/api/playground/chats', {
-        method: 'POST', headers, body: '{}',
+        method: 'POST', headers,
+        body: JSON.stringify({ settings: { contextPolicy: { mode: 'off', triggerPct: 85, targetPct: 65 } } }),
       });
       assert.equal(create.status, 201);
       const { chat } = await create.json() as { chat: { id: string } };
@@ -181,12 +182,15 @@ describe('Phase 1 Backend (Issue #127) — Playground Multimodal & Modality Erro
       const detail = await fix.app.request('/api/playground/chats/' + chat.id, { headers });
       const data = await detail.json() as { contextSummary: { coveredMessages: number } };
       assert.equal(data.contextSummary.coveredMessages, 2);
-      const sent = await chatRequest({ action: 'compact' });
+      const sent = await chatRequest({ action: 'reuse', triggerPct: 100, targetPct: 65 });
       assert.equal(sent.status, 200);
       assert.equal(requests.length, 2);
       assert.ok(requests[1]?.some((item) => item.content.includes('Compact operation test summary.')));
       assert.equal(requests[1]?.some((item) => item.content.includes('Earlier response')), false);
       assert.equal(sent.headers.get('x-bifrost-context-summarized'), '2');
+      const reopened = await fix.app.request('/api/playground/chats/' + chat.id, { headers });
+      const saved = await reopened.json() as { settings: { contextPolicy: unknown } };
+      assert.deepEqual(saved.settings.contextPolicy, { mode: 'off', triggerPct: 85, targetPct: 65 });
     } finally {
       fix.db.close();
     }

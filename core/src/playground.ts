@@ -610,6 +610,7 @@ export async function handlePlaygroundChat(
     }
     const originalConversation = messages.filter((item) => item.role !== 'system');
     const isCompaction = contextRequest.action === 'compact' || contextRequest.action === 'compact-only';
+    const reuseOnly = contextRequest.action === 'reuse';
     if (isCompaction && !boundChatId) {
       return jsonResponse({ error: 'Compaction requires a saved chat.', code: 'context_chat_required' }, 400);
     }
@@ -627,7 +628,8 @@ export async function handlePlaygroundChat(
       role: 'system', content: formatContextSummaryPrefix(usable.text),
     } : null;
     const candidate = protectedSummary ? [protectedSummary, ...withoutCovered] : withoutCovered;
-    const plan = planPlaygroundContext(candidate, contextLength, maxTokens, contextRequest, extras);
+    const planningOptions = reuseOnly ? { ...contextRequest, triggerPct: 100, omitTurns: null } : contextRequest;
+    const plan = planPlaygroundContext(candidate, contextLength, maxTokens, planningOptions, extras);
     if (contextRequest.action === 'preview') {
       return jsonResponse({ context: { ...plan.details, summarizedMessages: usable?.coveredMessages ?? 0 } });
     }
@@ -702,14 +704,14 @@ export async function handlePlaygroundChat(
       if (contextRequest.action === 'compact-only') {
         return jsonResponse({ context: { ...plan.details, summarizedMessages: usable?.coveredMessages ?? 0 } });
       }
-      if (plan.details.fits === false || (isCompaction && plan.details.omittedMessages > 0)) {
+      if (plan.details.fits === false || ((isCompaction || reuseOnly) && plan.details.omittedMessages > 0)) {
         return jsonResponse({
           error: 'The protected messages exceed the estimated context budget.',
           code: 'context_budget_exceeded',
           context: plan.details,
         }, 413);
       }
-      sentMessages = isCompaction ? candidate : plan.messages;
+      sentMessages = isCompaction || reuseOnly ? candidate : plan.messages;
       omittedMessageCount = plan.details.omittedMessages;
       if (protectedSummary && usable) {
         sentMessages = attachContextSummary(
