@@ -1,3 +1,4 @@
+import type { RouteExecutionPage, RouteStatsRange, RouteUsageStats } from './types';
 import type {
   ActivityGroupBy,
   ActivityMetricsData,
@@ -2851,6 +2852,24 @@ export const api = {
   },
 
   /* Conditional Routing Flows — Virtual `route/<slug>` Models (Issue #129) */
+
+  getRouteUsage(id: string, range: RouteStatsRange, signal: AbortSignal): Promise<RouteUsageStats> {
+    return request<RouteUsageStats>(
+      `/api/routes/${encodeURIComponent(id)}/usage?range=${range}`,
+      { signal },
+    );
+  },
+
+  getRouteExecutions(
+    id: string, range: RouteStatsRange, before: number | null, signal: AbortSignal,
+  ): Promise<RouteExecutionPage> {
+    const query = new URLSearchParams({ range });
+    if (before !== null) query.set('before', String(before));
+    return request<RouteExecutionPage>(
+      `/api/routes/${encodeURIComponent(id)}/executions?${query}`,
+      { signal },
+    );
+  },
 
   async listRoutes(): Promise<RoutingFlow[]> {
     const raw = await request<unknown>('/api/routes', { method: 'GET' });

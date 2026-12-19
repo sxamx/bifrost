@@ -1045,3 +1045,45 @@ export interface RoutingFlowSimulationResult {
   maxHops: number;
   steps: RoutingFlowSimulationStep[];
 }
+
+export type RouteStatsRange = 'today' | '24h' | '7d' | '30d';
+
+export interface RouteUsageStats {
+  totals: { totalTokens: number };
+  nodes: Array<{
+    nodeId: string | null;
+    modelFullId: string;
+    totalTokens: number;
+    tokenSharePct: number | null;
+    usageRecords: number;
+    errorRecords: number;
+    avgTtftMs: number | null;
+    avgTokensPerSec: number | null;
+  }>;
+}
+
+export interface RouteExecutionPage {
+  summary: {
+    requests: number;
+    succeeded: number;
+    failed: number;
+    cancelled: number;
+    quotaRejected: number;
+    withFallback: number;
+  };
+  executions: Array<{
+    id: string;
+    createdAt: number;
+    durationMs: number;
+    outcome: 'ok' | 'error' | 'cancelled' | 'quota_rejected';
+    resolvedModelFullId: string | null;
+    steps: Array<{
+      nodeId: string;
+      modelFullId: string;
+      status: number;
+      errorCategory: string | null;
+      matchedCondition?: string;
+    }>;
+  }>;
+  nextBefore: number | null;
+}
