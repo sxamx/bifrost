@@ -136,6 +136,66 @@ afterEach(() => {
 });
 
 describe('Phase 1 Backend (Issue #127) — Playground Multimodal & Modality Errors', () => {
+  it('compacts explicitly, persists an encrypted summary and reuses it on a later send', async () => {
+    const requests: Array<Array<{ role: string; content: string }>> = [];
+    const fix = await setupMultimodalFixture({
+      fetchImpl: createOfflineFetch(async (input, init) => {
+        if (!String(input).endsWith('/chat/completions')) return undefined;
+        const raw = JSON.parse(String(init?.body)) as { messages: typeof requests[number] };
+        requests.push(raw.messages);
+        return new Response(JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: requests.length === 1
+            ? 'Compact operation test summary.'
+            : 'Normal response.' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 22, completion_tokens: 6 },
+        }), { headers: { 'Content-Type': 'application/json' } });
+      }),
+    });
+    try {
+      fix.db.prepare('UPDATE models SET context_length = 4096 WHERE full_id = ?').run(fix.modelFullId);
+      const headers = { Cookie: fix.adminCookie, 'Content-Type': 'application/json' };
+      const create = await fix.app.request('/api/playground/chats', {
+        method: 'POST', headers,
+        body: JSON.stringify({ settings: { contextPolicy: { mode: 'off', triggerPct: 85, targetPct: 65 } } }),
+      });
+      assert.equal(create.status, 201);
+      const { chat } = await create.json() as { chat: { id: string } };
+      const messages = [
+        { role: 'user', content: 'Earlier context '.repeat(24) },
+        { role: 'assistant', content: 'Earlier response '.repeat(24) },
+        { role: 'user', content: 'Current request' },
+      ];
+      const chatRequest = (context: object) => fix.app.request('/api/playground/chat', {
+        method: 'POST', headers,
+        body: JSON.stringify({ chatId: chat.id, model: fix.modelFullId, messages, stream: false, context }),
+      });
+      const preview = await chatRequest({ action: 'preview', omitTurns: 1 });
+      assert.equal(preview.status, 200);
+      assert.equal(requests.length, 0);
+      const compact = await chatRequest({ action: 'compact-only', omitTurns: 1 });
+      assert.equal(compact.status, 200);
+      assert.equal(requests.length, 1);
+
+      const row = fix.db.prepare('SELECT encrypted_context_summary FROM playground_chats WHERE id = ?').get(chat.id);
+      assert.ok(row?.encrypted_context_summary instanceof Uint8Array);
+      assert.equal(Buffer.from(row.encrypted_context_summary).includes('Compact operation test summary.'), false);
+      const detail = await fix.app.request('/api/playground/chats/' + chat.id, { headers });
+      const data = await detail.json() as { contextSummary: { coveredMessages: number } };
+      assert.equal(data.contextSummary.coveredMessages, 2);
+      const sent = await chatRequest({ action: 'reuse', triggerPct: 100, targetPct: 65 });
+      assert.equal(sent.status, 200);
+      assert.equal(requests.length, 2);
+      assert.ok(requests[1]?.some((item) => item.content.includes('Compact operation test summary.')));
+      assert.equal(requests[1]?.some((item) => item.content.includes('Earlier response')), false);
+      assert.equal(sent.headers.get('x-bifrost-context-summarized'), '2');
+      const reopened = await fix.app.request('/api/playground/chats/' + chat.id, { headers });
+      const saved = await reopened.json() as { settings: { contextPolicy: unknown } };
+      assert.deepEqual(saved.settings.contextPolicy, { mode: 'off', triggerPct: 85, targetPct: 65 });
+    } finally {
+      fix.db.close();
+    }
+  });
+
   it('1) isModalityUnsupportedError accurately classifies positive and negative error patterns', () => {
     // Positive cases
     assert.equal(
