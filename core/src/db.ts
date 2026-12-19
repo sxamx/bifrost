@@ -186,6 +186,12 @@ CREATE TABLE IF NOT EXISTS system_logs (
 CREATE INDEX IF NOT EXISTS idx_syslogs_created ON system_logs(created_at);
 
 -- Caché de catálogos externos y benchmarks
+CREATE TABLE IF NOT EXISTS retention_policy (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  usage_days INTEGER CHECK (usage_days IN (30, 90, 120, 365)),
+  system_days INTEGER CHECK (system_days IN (30, 90, 120, 365))
+);
+
 CREATE TABLE IF NOT EXISTS external_cache (
   cache_key TEXT PRIMARY KEY,
   payload_json TEXT NOT NULL,
@@ -443,6 +449,16 @@ function ensureInternalApiKeysColumns(db: DatabaseSync): void {
   }
 }
 
+function ensurePlaygroundContextSummaryColumn(db: DatabaseSync): void {
+  const columns = db.prepare('PRAGMA table_info(playground_chats)').all();
+  if (!columns.some((column) => column.name === 'encrypted_context_summary')) {
+    db.exec('ALTER TABLE playground_chats ADD COLUMN encrypted_context_summary BLOB');
+  }
+  if (!columns.some((column) => column.name === 'context_omitted_messages')) {
+    db.exec('ALTER TABLE playground_chats ADD COLUMN context_omitted_messages INTEGER NOT NULL DEFAULT 0');
+  }
+}
+
 function ensureUsageLogsColumns(db: DatabaseSync): void {
   const cols = db
     .prepare(`PRAGMA table_info(usage_logs)`)
@@ -548,6 +564,7 @@ export function initDatabase(db: DatabaseSync): DatabaseSync {
   ensureModelsColumns(db);
   ensureInternalApiKeysColumns(db);
   ensureUsageLogsColumns(db);
+  ensurePlaygroundContextSummaryColumn(db);
   ensurePlaygroundChatsColumns(db);
   ensurePlaygroundMessagesColumns(db);
   return db;

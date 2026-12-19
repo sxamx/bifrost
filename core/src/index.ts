@@ -1,3 +1,4 @@
+import { runRetentionTick } from './retention.js';
 import { createApp } from './app.js';
 import { loadMasterKeyOrExit } from './crypto.js';
 import { openDatabase, writeSystemLog } from './db.js';
@@ -57,14 +58,14 @@ const triggerModelsAutoSyncTick = () => {
 const modelsAutoSyncInterval = setInterval(triggerModelsAutoSyncTick, AUTO_SYNC_INTERVAL_MS);
 modelsAutoSyncInterval.unref();
 
-// STB-07: Periodic maintenance (expired sessions cleanup + passive WAL checkpoint ONLY;
-// historical usage_logs and system_logs are NEVER automatically deleted).
+// History retention is unlimited until an administrator explicitly sets a policy.
 const MAINTENANCE_INTERVAL_MS = 15 * 60 * 1000;
 const triggerSqliteMaintenanceTick = () => {
   if (shuttingDown || shutdownAbortController.signal.aborted) return;
   try {
     const nowSec = Math.floor(Date.now() / 1000);
     db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(nowSec);
+    runRetentionTick(db, nowSec);
     db.exec('PRAGMA wal_checkpoint(PASSIVE);');
   } catch {
     // Non-fatal periodic maintenance error

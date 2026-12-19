@@ -42,6 +42,7 @@ export interface PlaygroundImageAttachment {
 }
 
 export interface PlaygroundChatSettings {
+  contextPolicy?: { mode: 'off' | 'trim' | 'compact'; triggerPct: number; targetPct: number };
   reasoningEffort?: PlaygroundReasoningEffort;
   temperature?: number | null;
   maxTokens?: number | null;
@@ -320,6 +321,22 @@ export function sanitizePlaygroundChatSettings(raw: unknown): PlaygroundChatSett
         'settings.systemPrompt must be a string or null.',
       );
     }
+  }
+
+  if (obj.contextPolicy !== undefined) {
+    const rawPolicy = obj.contextPolicy;
+    if (!rawPolicy || typeof rawPolicy !== 'object' || Array.isArray(rawPolicy)) {
+      throw new PlaygroundHistoryError(400, 'settings.contextPolicy must be an object.');
+    }
+    const { mode, triggerPct, targetPct } = rawPolicy as Record<string, unknown>;
+    if ((mode !== 'off' && mode !== 'trim' && mode !== 'compact') ||
+        typeof triggerPct !== 'number' || !Number.isInteger(triggerPct) || triggerPct > 100 ||
+        typeof targetPct !== 'number' || !Number.isInteger(targetPct) || targetPct < 1 ||
+        targetPct >= triggerPct) {
+      throw new PlaygroundHistoryError(400, 'Invalid context policy settings.');
+    }
+    out.contextPolicy = { mode, triggerPct, targetPct };
+    hasAny = true;
   }
 
   return hasAny ? out : null;
@@ -850,9 +867,13 @@ export function updatePlaygroundChat(
   const nextModelFullId = hasModel
     ? validateModelFullId(rawBody.modelFullId)
     : (existing.model_full_id ?? null);
+  const existingSettings = decryptChatSettings(existing.encrypted_settings, userKey);
   const nextSettings = hasSettings
     ? sanitizePlaygroundChatSettings(rawBody.settings)
-    : decryptChatSettings(existing.encrypted_settings, userKey);
+    : existingSettings;
+  if (nextSettings && !nextSettings.contextPolicy && existingSettings?.contextPolicy) {
+    nextSettings.contextPolicy = existingSettings.contextPolicy;
+  }
   const nextEncryptedSettings = hasSettings
     ? encryptChatSettings(nextSettings, userKey)
     : existing.encrypted_settings;

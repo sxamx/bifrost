@@ -725,19 +725,23 @@ export async function fetchRemoteMarketplaceCatalog(options: {
   return { manifests: result.manifests, unapprovedIds: result.unapprovedIds };
 }
 
-function loadInstalledProviderHashes(db: DatabaseSync): Map<string, string> {
-  const rows = db
-    .prepare(`SELECT id, schema_json, manifest_hash FROM providers`)
-    .all() as Array<{ id: string; schema_json: string; manifest_hash: string | null }>;
+export const LOCAL_URL_PROVIDER_SOURCE_ID = 'local-url';
 
-  const map = new Map<string, string>();
+type InstalledProviderManifest = { hash: string; sourceId: string | null };
+
+function loadInstalledProviderHashes(db: DatabaseSync): Map<string, InstalledProviderManifest> {
+  const rows = db
+    .prepare(`SELECT id, schema_json, manifest_hash, source_id FROM providers`)
+    .all() as Array<{ id: string; schema_json: string; manifest_hash: string | null; source_id: string | null }>;
+
+  const map = new Map<string, InstalledProviderManifest>();
   for (const row of rows) {
     try {
       const parsed = JSON.parse(row.schema_json) as unknown;
-      map.set(row.id, computeManifestHash(parsed));
+      map.set(row.id, { hash: computeManifestHash(parsed), sourceId: row.source_id });
     } catch {
       if (row.manifest_hash) {
-        map.set(row.id, row.manifest_hash);
+        map.set(row.id, { hash: row.manifest_hash, sourceId: row.source_id });
       }
     }
   }
@@ -752,7 +756,7 @@ function enrichManifestEntry(
     isOfficial: boolean;
     indexUpdatedAt: string | null;
   },
-  installedHashes: Map<string, string>,
+  installedHashes: Map<string, InstalledProviderManifest>,
 ): EnrichedMarketplaceManifest {
   const cleanForHash = stripMarketplaceWrapperFields(
     manifest as unknown as Record<string, unknown>,
@@ -760,9 +764,12 @@ function enrichManifestEntry(
   const manifestHash = computeManifestHash(cleanForHash);
   const manifestVersion =
     manifest.publishedAt ?? meta.indexUpdatedAt ?? manifestHash.slice(0, 8);
-  const installedHash = installedHashes.get(manifest.id) ?? null;
+  const installedProvider = installedHashes.get(manifest.id);
+  const installedHash = installedProvider?.hash ?? null;
   const installed = installedHash !== null;
-  const updateAvailable = installed && installedHash !== manifestHash;
+  const updateAvailable = installed &&
+    installedProvider?.sourceId !== LOCAL_URL_PROVIDER_SOURCE_ID &&
+    installedHash !== manifestHash;
 
   return {
     ...manifest,
