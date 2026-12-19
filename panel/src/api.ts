@@ -1,4 +1,5 @@
 import type { RouteExecutionPage, RouteStatsRange, RouteUsageStats } from './types';
+import type { RetentionPolicy, RetentionPreview } from './types';
 import type {
   ActivityGroupBy,
   ActivityMetricsData,
@@ -2203,6 +2204,30 @@ export const api = {
       },
       items,
     };
+  },
+
+  getRetentionPolicy(signal: AbortSignal) {
+    return request<{ policy: RetentionPolicy }>('/api/system/retention', { signal });
+  },
+
+  previewRetention(policy: RetentionPolicy) {
+    return request<RetentionPreview>('/api/system/retention', {
+      method: 'POST',
+      body: JSON.stringify(policy),
+    });
+  },
+
+  saveRetention(preview: RetentionPreview) {
+    return request<{ policy: RetentionPolicy }>('/api/system/retention', {
+      method: 'PUT',
+      body: JSON.stringify({
+        ...preview.policy,
+        previewedAt: preview.previewedAt,
+        usageRows: preview.usageRows,
+        systemRows: preview.systemRows,
+        confirm: true,
+      }),
+    });
   },
 
   async getSystemLogs(filters: {

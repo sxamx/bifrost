@@ -1087,4 +1087,16 @@ export interface RouteExecutionPage {
     }>;
   }>;
   nextBefore: number | null;
+export interface RetentionPolicy {
+  usageDays: number | null;
+  systemDays: number | null;
+}
+
+export interface RetentionPreview {
+  policy: RetentionPolicy;
+  previewedAt: number;
+  usageBefore: number | null;
+  systemBefore: number | null;
+  usageRows: number;
+  systemRows: number;
 }
