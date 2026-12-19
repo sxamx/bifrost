@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { decryptSecret } from './crypto.js';
 import { writeSystemLog } from './db.js';
@@ -12,6 +13,7 @@ import {
 import {
   type RoutingErrorCategory,
   type RoutingFlowNode,
+  type RoutingFlowEdge,
   extractVirtualRouteSlug,
   formatVirtualRouteModelId,
   getEnabledRoutingFlowBySlug,
@@ -725,7 +727,14 @@ export function markKeyFailure(
   }
 }
 
+interface RouteUsageOrigin {
+  routeId: string;
+  nodeId: string;
+  executionId: string;
+}
+
 interface UsageLogEntryInput {
+  routeUsage?: RouteUsageOrigin;
   userId: string;
   providerId: string;
   providerKeyId: string | null;
@@ -760,8 +769,8 @@ function recordUsageLog(db: DatabaseSync, entry: UsageLogEntryInput): void {
     `INSERT INTO usage_logs (
        user_id, provider_id, provider_key_id, internal_api_key_id, model_full_id,
        prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens,
-       ttft_ms, duration_ms, tokens_per_sec, status, error_type, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ttft_ms, duration_ms, tokens_per_sec, status, error_type, created_at, route_id, route_node_id, route_execution_id
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     entry.userId,
     entry.providerId,
@@ -778,6 +787,9 @@ function recordUsageLog(db: DatabaseSync, entry: UsageLogEntryInput): void {
     entry.status,
     entry.errorType,
     toSafeNonNegInt(entry.createdAt),
+    entry.routeUsage?.routeId ?? null,
+    entry.routeUsage?.nodeId ?? null,
+    entry.routeUsage?.executionId ?? null,
   );
 }
 
@@ -1558,6 +1570,7 @@ export async function executeChatCompletions(options: {
   now: () => number;
   userId: string;
   internalApiKeyId?: string | null;
+  routeUsage?: RouteUsageOrigin;
   modelFullId: string;
   modelId: string;
   providerRow: Record<string, unknown>;
@@ -1578,6 +1591,7 @@ export async function executeChatCompletions(options: {
     now,
     userId,
     internalApiKeyId = null,
+    routeUsage,
     modelFullId,
     modelId,
     providerRow,
@@ -2085,6 +2099,7 @@ export async function executeChatCompletions(options: {
               providerId,
               providerKeyId: key.id,
               internalApiKeyId,
+              routeUsage,
               modelFullId,
               promptTokens: 0,
               completionTokens: 0,
@@ -2127,6 +2142,7 @@ export async function executeChatCompletions(options: {
               providerId,
               providerKeyId: key.id,
               internalApiKeyId,
+              routeUsage,
               modelFullId,
               promptTokens: 0,
               completionTokens: 0,
@@ -2202,6 +2218,7 @@ export async function executeChatCompletions(options: {
             providerId,
             providerKeyId: key.id,
             internalApiKeyId,
+            routeUsage,
             modelFullId,
             promptTokens: resolvedTokens.promptTokens,
             completionTokens: resolvedTokens.completionTokens,
@@ -2268,6 +2285,7 @@ export async function executeChatCompletions(options: {
         providerId,
         providerKeyId: lastKeyId,
         internalApiKeyId,
+        routeUsage,
         modelFullId,
         promptTokens: 0,
         completionTokens: 0,
@@ -2569,6 +2587,7 @@ export async function executeChatCompletions(options: {
           providerId,
           providerKeyId: nrf.keyId,
           internalApiKeyId,
+          routeUsage,
           modelFullId,
           promptTokens: 0,
           completionTokens: 0,
@@ -2605,6 +2624,7 @@ export async function executeChatCompletions(options: {
         providerId,
         providerKeyId: lastStreamOpenKeyId,
         internalApiKeyId,
+        routeUsage,
         modelFullId,
         promptTokens: 0,
         completionTokens: 0,
@@ -3105,6 +3125,7 @@ export async function executeChatCompletions(options: {
                   providerId,
                   providerKeyId: currentKey.id,
                   internalApiKeyId,
+                  routeUsage,
                   modelFullId,
                   promptTokens: resolvedAborted.promptTokens,
                   completionTokens: resolvedAborted.completionTokens,
@@ -3158,6 +3179,7 @@ export async function executeChatCompletions(options: {
                   providerId,
                   providerKeyId: currentKey.id,
                   internalApiKeyId,
+                  routeUsage,
                   modelFullId,
                   promptTokens: resolvedClientErr.promptTokens,
                   completionTokens: resolvedClientErr.completionTokens,
@@ -3255,6 +3277,7 @@ export async function executeChatCompletions(options: {
                   providerId,
                   providerKeyId: currentKey.id,
                   internalApiKeyId,
+                  routeUsage,
                   modelFullId,
                   promptTokens: resolvedFinal.promptTokens,
                   completionTokens: resolvedFinal.completionTokens,
@@ -3424,6 +3447,7 @@ export async function executeChatCompletions(options: {
                 providerId,
                 providerKeyId: lastKeyUsedId,
                 internalApiKeyId,
+                routeUsage,
                 modelFullId,
                 promptTokens: resolvedErr.promptTokens,
                 completionTokens: resolvedErr.completionTokens,
@@ -4398,6 +4422,15 @@ async function peekSseStreamBeforeFirstToken(
   };
 }
 
+type RouteExecutionOutcome = 'ok' | 'error' | 'cancelled' | 'quota_rejected';
+type RouteExecutionStep = {
+  nodeId: string;
+  modelFullId: string;
+  status: number;
+  errorCategory: RoutingErrorCategory | 'stream_error' | 'cancelled' | null;
+  matchedCondition?: RoutingFlowEdge['condition'];
+};
+
 function buildCommittedSseResponse(
   sourceHeaders: Headers,
   bufferedChunks: Uint8Array[],
@@ -4405,6 +4438,7 @@ function buildCommittedSseResponse(
   routeSlug: string,
   resolvedModelFullId: string,
   hops: number,
+  settle: (outcome: 'end' | 'error' | 'cancelled') => void,
   signal?: AbortSignal,
 ): Response {
   let readerClosed = false;
@@ -4425,11 +4459,12 @@ function buildCommittedSseResponse(
   };
 
   const onAbort = () => {
+    settle('cancelled');
     closeReader();
   };
   if (signal) {
     if (signal.aborted) {
-      closeReader();
+      onAbort();
     } else {
       signal.addEventListener('abort', onAbort, { once: true });
     }
@@ -4458,16 +4493,19 @@ function buildCommittedSseResponse(
           } catch {
             // Ignore releaseLock errors
           }
+          settle('end');
           controller.close();
           return;
         }
         controller.enqueue(value);
       } catch (err) {
+        settle('error');
         closeReader();
         controller.error(err);
       }
     },
     cancel() {
+      settle('cancelled');
       closeReader();
     },
   });
@@ -4622,9 +4660,34 @@ export async function executeRoutedChatCompletions(
     );
   }
 
+  const executionId = randomUUID();
+  const routeId = flow.id;
+  const executionStartedAt = now();
+  const executionSteps: RouteExecutionStep[] = [];
+  let executionRecorded = false;
+
+  function finishExecution(outcome: RouteExecutionOutcome, resolvedModelFullId: string | null = null) {
+    if (executionRecorded) return;
+    executionRecorded = true;
+    try {
+      db.prepare(`
+        INSERT INTO route_executions (id, route_id, created_at, duration_ms, outcome,
+                                      resolved_model_full_id, steps_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        executionId, routeId, Math.floor(executionStartedAt / 1000),
+        Math.max(0, Math.round(now() - executionStartedAt)), outcome,
+        resolvedModelFullId, JSON.stringify(executionSteps),
+      );
+    } catch {
+      // A telemetry write failure must not change the completion response.
+    }
+  }
+
   // Enforce server-side UTC daily token quota before entering the routing graph
   const initialQuotaCheck = checkUserDailyQuotaUtc(db, userId, now());
   if (initialQuotaCheck.exceeded) {
+    finishExecution('quota_rejected');
     const quotaHeaders = new Headers(initialQuotaCheck.response.headers);
     quotaHeaders.set('X-Bifrost-Route', flow.slug);
     quotaHeaders.set('X-Bifrost-Route-Hops', '0');
@@ -4705,6 +4768,7 @@ export async function executeRoutedChatCompletions(
           now,
           userId,
           internalApiKeyId,
+          routeUsage: { routeId, nodeId: node.id, executionId },
           modelFullId: modelRow.full_id,
           modelId: modelRow.model_id,
           providerRow,
@@ -4720,6 +4784,13 @@ export async function executeRoutedChatCompletions(
       }
     }
 
+    const step: RouteExecutionStep = {
+      nodeId: node.id,
+      modelFullId: node.modelFullId,
+      status: hopRes.status,
+      errorCategory: null,
+    };
+    executionSteps.push(step);
     // Success path
     if (hopRes.ok) {
       const contentType = (hopRes.headers.get('content-type') ?? '').toLowerCase();
@@ -4733,10 +4804,32 @@ export async function executeRoutedChatCompletions(
             flow.slug,
             node.modelFullId,
             hops,
+            (result) => {
+              if (executionRecorded) return;
+              let outcome: RouteExecutionOutcome = result === 'cancelled' ? 'cancelled' : 'error';
+              if (result === 'end') {
+                try {
+                  const usage = db.prepare(`
+                    SELECT status, error_type FROM usage_logs
+                    WHERE route_execution_id = ? AND route_node_id = ?
+                    ORDER BY id DESC LIMIT 1
+                  `).get(executionId, node.id);
+                  if (usage?.status === 'ok' || usage?.status === 'resumed') outcome = 'ok';
+                  if (usage?.error_type === 'client_aborted') outcome = 'cancelled';
+                } catch {
+                  // Keep the stream response independent from telemetry access.
+                }
+              }
+              step.errorCategory = outcome === 'cancelled' ? 'cancelled' :
+                outcome === 'error' ? 'stream_error' : null;
+              finishExecution(outcome, outcome === 'ok' ? node.modelFullId : null);
+            },
             signal,
           );
         }
         if (peek.kind === 'aborted') {
+          step.errorCategory = 'cancelled';
+          finishExecution('cancelled');
           return openAiErrorJson(
             'Client closed the request before stream emitted first token.',
             'invalid_request_error',
@@ -4763,7 +4856,10 @@ export async function executeRoutedChatCompletions(
         lastMessage = peek.message;
         lastRetryAfter = null;
 
+        step.status = inlineStatus;
+        step.errorCategory = classified.category;
         if (classified.stopImmediately) {
+          finishExecution(classified.stopReason === 'client_aborted' ? 'cancelled' : 'quota_rejected');
           return buildTerminalRouteErrorResponse(
             inlineStatus,
             inlineParsed,
@@ -4800,6 +4896,7 @@ export async function executeRoutedChatCompletions(
           break;
         }
 
+        step.matchedCondition = nextEdge.condition;
         const nextNode = nodesById.get(nextEdge.targetNodeId);
         safeWriteSystemLog(
           db,
@@ -4824,6 +4921,7 @@ export async function executeRoutedChatCompletions(
         continue;
       }
 
+      finishExecution('ok', node.modelFullId);
       const headers = new Headers(hopRes.headers);
       headers.set('X-Bifrost-Route', flow.slug);
       headers.set('X-Bifrost-Resolved-Model', node.modelFullId);
@@ -4860,7 +4958,9 @@ export async function executeRoutedChatCompletions(
     lastMessage = safeMsg;
     lastRetryAfter = retryAfter;
 
+    step.errorCategory = classified.category;
     if (classified.stopImmediately) {
+      finishExecution(classified.stopReason === 'client_aborted' ? 'cancelled' : 'quota_rejected');
       const headers = new Headers({
         'Content-Type': 'application/json; charset=utf-8',
         'X-Bifrost-Route': flow.slug,
@@ -4894,6 +4994,7 @@ export async function executeRoutedChatCompletions(
       break;
     }
 
+    step.matchedCondition = nextEdge.condition;
     const nextNode = nodesById.get(nextEdge.targetNodeId);
     safeWriteSystemLog(
       db,
@@ -4918,6 +5019,7 @@ export async function executeRoutedChatCompletions(
     currentNodeId = nextEdge.targetNodeId;
   }
 
+  finishExecution('error');
   return buildTerminalRouteErrorResponse(
     lastStatus,
     lastParsedObj,

@@ -200,6 +200,8 @@ interface BackupUsageLogRecord {
   provider_id: string;
   provider_key_id: string | null;
   internal_api_key_id?: string | null;
+  route_id?: string | null;
+  route_node_id?: string | null;
   model_full_id: string;
   prompt_tokens: number;
   completion_tokens: number;
@@ -391,6 +393,8 @@ const USAGE_LOG_KEYS = new Set([
   'provider_id',
   'provider_key_id',
   'internal_api_key_id',
+  'route_id',
+  'route_node_id',
   'model_full_id',
   'prompt_tokens',
   'completion_tokens',
@@ -1114,6 +1118,8 @@ function validateBackupJsonPayload(
       provider_id: reqString(r, 'provider_id', `usageLogs[${i}]`),
       provider_key_id: optString(r, 'provider_key_id', `usageLogs[${i}]`),
       internal_api_key_id: optString(r, 'internal_api_key_id', `usageLogs[${i}]`),
+      route_id: optString(r, 'route_id', `usageLogs[${i}]`),
+      route_node_id: optString(r, 'route_node_id', `usageLogs[${i}]`),
       model_full_id: reqString(r, 'model_full_id', `usageLogs[${i}]`),
       prompt_tokens: reqInt(r, 'prompt_tokens', `usageLogs[${i}]`),
       completion_tokens: reqInt(r, 'completion_tokens', `usageLogs[${i}]`),
@@ -1622,7 +1628,7 @@ export async function exportEncryptedBackup(
       ? (
           db
             .prepare(
-              `SELECT id, user_id, provider_id, provider_key_id, internal_api_key_id, model_full_id,
+              `SELECT id, user_id, provider_id, provider_key_id, internal_api_key_id, route_id, route_node_id, model_full_id,
                       prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens,
                       ttft_ms, duration_ms, tokens_per_sec, status, error_type, created_at
                FROM usage_logs
@@ -1641,6 +1647,8 @@ export async function exportEncryptedBackup(
             r.internal_api_key_id === null || r.internal_api_key_id === undefined
               ? null
               : String(r.internal_api_key_id),
+          ...(r.route_id == null ? {} : { route_id: String(r.route_id) }),
+          ...(r.route_node_id == null ? {} : { route_node_id: String(r.route_node_id) }),
           model_full_id: String(r.model_full_id),
           prompt_tokens: Number(r.prompt_tokens),
           completion_tokens: Number(r.completion_tokens),
@@ -2259,6 +2267,7 @@ export async function importEncryptedBackup(
       `SELECT 1 FROM usage_logs
        WHERE user_id = ? AND provider_id = ? AND model_full_id = ?
          AND COALESCE(internal_api_key_id, '') = COALESCE(?, '')
+         AND route_id IS ? AND route_node_id IS ?
          AND created_at = ? AND duration_ms = ?
          AND prompt_tokens = ? AND completion_tokens = ? AND status = ?
        LIMIT 1`,
@@ -2266,17 +2275,17 @@ export async function importEncryptedBackup(
     const hasUsageIdStmt = db.prepare(`SELECT 1 FROM usage_logs WHERE id = ? LIMIT 1`);
     const insertUsageWithIdStmt = db.prepare(
       `INSERT INTO usage_logs (
-         id, user_id, provider_id, provider_key_id, internal_api_key_id, model_full_id,
+         id, user_id, provider_id, provider_key_id, internal_api_key_id, route_id, route_node_id, model_full_id,
          prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens,
          ttft_ms, duration_ms, tokens_per_sec, status, error_type, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const insertUsageAutoIdStmt = db.prepare(
       `INSERT INTO usage_logs (
-         user_id, provider_id, provider_key_id, internal_api_key_id, model_full_id,
+         user_id, provider_id, provider_key_id, internal_api_key_id, route_id, route_node_id, model_full_id,
          prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens,
          ttft_ms, duration_ms, tokens_per_sec, status, error_type, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     let restoredUsageLogsCount = 0;
     for (const ul of payload.usageLogs) {
@@ -2290,6 +2299,8 @@ export async function importEncryptedBackup(
         ul.provider_id,
         ul.model_full_id,
         internalKeyId,
+        ul.route_id ?? null,
+        ul.route_node_id ?? null,
         ul.created_at,
         ul.duration_ms,
         ul.prompt_tokens,
@@ -2306,6 +2317,8 @@ export async function importEncryptedBackup(
           ul.provider_id,
           ul.provider_key_id,
           internalKeyId,
+          ul.route_id ?? null,
+          ul.route_node_id ?? null,
           ul.model_full_id,
           ul.prompt_tokens,
           ul.completion_tokens,
@@ -2325,6 +2338,8 @@ export async function importEncryptedBackup(
           ul.provider_id,
           ul.provider_key_id,
           internalKeyId,
+          ul.route_id ?? null,
+          ul.route_node_id ?? null,
           ul.model_full_id,
           ul.prompt_tokens,
           ul.completion_tokens,

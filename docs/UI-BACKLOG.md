@@ -78,6 +78,21 @@ Registro vivo de tareas pendientes de interfaz (`panel/`) y decisiones de produc
 
 ---
 
+### Consumo de rutas
+
+Prioridad media. El backend expone `GET /api/routes/:id/usage?range=7d` (solo administradores, ID o slug, admite rutas inactivas). Rangos UTC: `today`, `24h`, `7d` (predeterminado), `30d`. Devuelve `{ routeId, range, rangeStartSec, rangeEndSec, totals, nodes }`. Cada elemento de `nodes` incluye `nodeId`, `modelFullId` y los mismos campos que `totals`: `usageRecords`, `promptTokens`, `completionTokens`, `reasoningTokens` y `cachedTokens`.
+
+`usageRecords` cuenta los registros de uso de los intentos, incluidos los fallbacks registrados. Una solicitud puede generar varios registros. Los tokens de cach? y razonamiento se informan por separado y pueden solaparse con entrada o salida seg?n el proveedor. El desglose conserva los pares hist?ricos de nodo y modelo aunque se edite el grafo. Sin datos, los totales son cero y `nodes` est? vac?o. La atribuci?n comienza con este cambio. Los totales y cada par nodo/modelo incluyen `errorRecords` (registros con estado `error`) y `totalTokens` (entrada + salida + razonamiento seg?n la misma convenci?n de las m?tricas de actividad). Por nodo/modelo se devuelven `tokenSharePct` (porcentaje de esos tokens sobre la ruta), `avgTtftMs` y `avgTokensPerSec` (promedios de las muestras positivas de registros exitosos o reanudados). Se devuelve `null` para un porcentaje sin consumo o un promedio sin muestras. Para consumo general de un modelo en toda la instancia, sigue disponible `GET /api/metrics/activity?groupBy=model&filterId=<modelFullId>`.
+
+
+### Ejecuciones de rutas
+
+Prioridad media. `GET /api/routes/:id/executions?range=7d&limit=25` (solo administradores, ID o slug) entrega `{ routeId, range, rangeStartSec, rangeEndSec, summary, executions, nextBefore }`. Los rangos son los mismos del endpoint de consumo. Pasar `nextBefore` como `before` para obtener la p?gina siguiente. `limit` admite de 1 a 100 entradas.
+
+`summary` cuenta solicitudes finalizadas del periodo (`requests, succeeded, failed, cancelled, quotaRejected, withFallback`). Cada ejecuci?n incluye `id, createdAt, durationMs, outcome, resolvedModelFullId, steps`. Los saltos se ordenan seg?n el recorrido e incluyen `nodeId, modelFullId, status, errorCategory` y, cuando se sigue una conexi?n, `matchedCondition`. En streaming, el estado HTTP del salto puede ser 200 aunque el resultado final sea error o cancelaci?n. El consumo permanece consultable por separado. El registro comienza con este cambio y solo contiene informaci?n operativa, sin datos de la cuenta ni contenido de la conversaci?n. Solo se registran solicitudes que llegan al motor de rutas. Un rechazo anterior en la autenticaci?n o cuota general queda fuera del registro. Los recorridos y su correlaci?n por solicitud son locales a la instancia y quedan fuera de los respaldos cifrados; estos conservan la atribuci?n de consumo por ruta y nodo.
+
+---
+
 ## UI-FUTURO — Decisiones en standby (NO implementar sin diseñar antes con el dueño)
 
 > **IMPORTANTE:** Ninguno de los siguientes puntos debe implementarse sin una definición de diseño y aprobación previa del dueño del repositorio.
