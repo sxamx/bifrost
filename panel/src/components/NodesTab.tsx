@@ -120,6 +120,7 @@ export const NodesTab: React.FC<NodesTabProps> = ({
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [updates, setUpdates] = useState<Record<string, NodeUpdateView>>({});
   const activeUpdate = useRef<string | null>(null);
+  const activeTest = useRef<string | null>(null);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   function setUpdate(id: string, value: NodeUpdateView) {
@@ -160,6 +161,8 @@ export const NodesTab: React.FC<NodesTabProps> = ({
   }, [nodes, providers]);
 
   async function handleTestNode(node: ExitNodeItem) {
+    if (activeTest.current || activeUpdate.current === node.id) return;
+    activeTest.current = node.id;
     setErrorBanner(null);
     setTestingId(node.id);
     try {
@@ -194,84 +197,51 @@ export const NodesTab: React.FC<NodesTabProps> = ({
         },
       }));
     } finally {
+      activeTest.current = null;
       setTestingId(null);
     }
   }
 
   async function handleUpdateNode(node: ExitNodeItem) {
-    if (activeUpdate.current) return;
+    if (activeUpdate.current || activeTest.current === node.id) return;
     activeUpdate.current = node.id;
     setUpdatingId(node.id);
     setErrorBanner(null);
     setBanner(null);
-    let finished = false;
-    let lastPhase: NodeUpdateView['phase'] = 'unknown';
-    setUpdate(node.id, { phase: 'unknown', message: 'Solicitando actualización…' });
-    const poll = async () => {
-      while (!finished && mounted.current) {
-        await new Promise(resolve => window.setTimeout(resolve, 1400));
-        if (finished || !mounted.current) break;
-        try {
-          const health = await api.testNode(node.id);
-          if (finished || !mounted.current) break;
-          if (health.updatePhase && health.updatePhase !== 'idle') {
-            lastPhase = health.updatePhase;
-            setUpdate(node.id, { phase: health.updatePhase, message: health.updateMessage });
-          }
-        } catch {
-          // The node may temporarily lose connectivity while restarting.
-        }
-      }
-    };
-    void poll();
+    setUpdate(node.id, { phase: 'requesting', message: 'Esperando la respuesta del agente…' });
     try {
       const result = await api.updateNode(node.id);
-      finished = true;
       const revision = { previousCommit: result.previousCommit, newCommit: result.newCommit };
-      if (result.restarting) {
-        setUpdate(node.id, { phase: 'restarting', message: result.message, ...revision });
-        let confirmed = false;
-        for (let attempt = 0; attempt < 24 && mounted.current; attempt++) {
-          await new Promise(resolve => window.setTimeout(resolve, 2500));
-          try {
-            const health = await api.testNode(node.id);
-            const refreshed = await api.getNodes();
-            const current = refreshed.find(item => item.id === node.id);
-            if (health.ok && health.updatePhase !== 'error' &&
-                (!health.updatePhase || health.updatePhase === 'idle') &&
-                (!result.newCommit || current?.commit === result.newCommit)) {
-              confirmed = true;
-              break;
-            }
-            if (health.updatePhase === 'error') {
-              setUpdate(node.id, { phase: 'error', message: health.updateMessage, ...revision });
-              return;
-            }
-          } catch {
-            // An interrupted health check does not establish success or failure.
-          }
-        }
-        setUpdate(node.id, { phase: confirmed ? 'complete' : 'unknown', message: confirmed ? 'El nodo volvió a responder.' : 'No se pudo confirmar el reinicio. Usa Probar para consultar el estado.', ...revision });
+      if (result.ok && result.restarting) {
+        setUpdate(node.id, {
+          phase: 'restarting',
+          message: [result.message, 'Usa Probar cuando el nodo haya terminado de reiniciarse.'].filter(Boolean).join(' '),
+          ...revision,
+        });
       } else {
-        setUpdate(node.id, { phase: result.ok ? 'complete' : 'error', message: result.message, ...revision });
+        setUpdate(node.id, {
+          phase: result.ok ? 'complete' : 'error',
+          message: result.message,
+          ...revision,
+        });
       }
-      if (mounted.current) await onNodesChanged();
     } catch (err) {
-      finished = true;
       const message = err instanceof Error ? err.message : 'No se pudo actualizar el nodo.';
       const data = err instanceof ApiError ? err.data : {};
       const diagnostic = {
         code: typeof data.code === 'string' ? data.code : undefined,
-        stage: typeof data.stage === 'string' ? data.stage : lastPhase === 'unknown' ? undefined : lastPhase,
+        stage: typeof data.stage === 'string' ? data.stage : undefined,
         hint: typeof data.hint === 'string' ? data.hint : undefined,
         recoveryCommand: typeof data.recoveryCommand === 'string' ? data.recoveryCommand : undefined,
         details: typeof data.details === 'string' ? data.details : undefined,
       };
       setUpdate(node.id, { phase: diagnostic.code === 'timeout' || diagnostic.code === 'update_in_progress' ? 'unknown' : 'error', message, diagnostic });
     } finally {
-      finished = true;
       activeUpdate.current = null;
-      if (mounted.current) setUpdatingId(null);
+      if (mounted.current) {
+        setUpdatingId(null);
+        try { await onNodesChanged(); } catch { /* Keep the reported update result. */ }
+      }
     }
   }
   async function handleCreateNode(e: React.FormEvent) {
@@ -575,7 +545,7 @@ export const NodesTab: React.FC<NodesTabProps> = ({
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
-                        disabled={testingId === node.id || updatingId === node.id}
+                        disabled={testingId !== null || updatingId === node.id}
                         onClick={() => void handleTestNode(node)}
                       >
                         {testingId === node.id ? 'Probando…' : 'Probar'}
@@ -584,7 +554,7 @@ export const NodesTab: React.FC<NodesTabProps> = ({
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
-                          disabled={updatingId !== null}
+                          disabled={updatingId !== null || testingId === node.id}
                           onClick={() => void handleUpdateNode(node)}
                         >
                           {updatingId === node.id ? 'Actualizando…' : 'Actualizar nodo'}
@@ -595,7 +565,7 @@ export const NodesTab: React.FC<NodesTabProps> = ({
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
-                          disabled={updatingId !== null}
+                          disabled={updatingId !== null || testingId === node.id}
                           onClick={() => void handleUpdateNode(node)}
                           title="Versión del nodo no reportada aún"
                         >

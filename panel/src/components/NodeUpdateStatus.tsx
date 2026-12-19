@@ -1,9 +1,8 @@
-import { useState } from 'react';
-import { copyTextToClipboard } from '../clipboard';
+import { CopySnippetButton } from './CopySnippetButton';
 import type { NodeUpdateErrorDetails, NodeUpdatePhase } from '../types';
 
 export interface NodeUpdateView {
-  phase: NodeUpdatePhase | 'complete' | 'unknown';
+  phase: NodeUpdatePhase | 'complete' | 'unknown' | 'requesting';
   message?: string | null;
   previousCommit?: string | null;
   newCommit?: string | null;
@@ -14,7 +13,6 @@ const phases = ['checking', 'pulling', 'installing', 'building', 'restarting'];
 const labels = ['Comprobar', 'Descargar', 'Instalar', 'Compilar', 'Reiniciar'];
 
 export function NodeUpdateStatus({ update }: { update: NodeUpdateView }) {
-  const [copied, setCopied] = useState(false);
   const complete = update.phase === 'complete';
   const error = update.phase === 'error';
   const active = phases.indexOf(error ? update.diagnostic?.stage ?? '' : update.phase);
@@ -50,7 +48,7 @@ export function NodeUpdateStatus({ update }: { update: NodeUpdateView }) {
           {diagnostic.stage && <p className="field-hint">Etapa: {diagnostic.stage}</p>}
           {diagnostic.hint && <p>{diagnostic.hint}</p>}
           {diagnostic.details && <pre>{diagnostic.details}</pre>}
-          {diagnostic.recoveryCommand && <div className="pv-code"><div className="pv-code-head"><span>Comando de recuperación</span><button className="btn btn-secondary btn-sm" onClick={async () => setCopied(await copyTextToClipboard(diagnostic.recoveryCommand!))}>{copied ? 'Copiado' : 'Copiar'}</button></div><pre>{diagnostic.recoveryCommand}</pre></div>}
+          {diagnostic.recoveryCommand && <div className="pv-code"><div className="pv-code-head"><span>Comando de recuperación</span><CopySnippetButton key={diagnostic.recoveryCommand} value={diagnostic.recoveryCommand} /></div><pre>{diagnostic.recoveryCommand}</pre></div>}
         </details>
       )}
     </div>

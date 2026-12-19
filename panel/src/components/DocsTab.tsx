@@ -1,16 +1,12 @@
 import {useState} from 'react';
-import {copyTextToClipboard} from '../clipboard';
+import { CopySnippetButton } from './CopySnippetButton';
 import {InfoTip} from './InfoTip';
 
 
 const base = `${window.location.origin}/v1`;
 const model='openrouter/deepseek/deepseek-chat-v3-0324:free';
-function Copy({value}:{value:string}) {
-  const [copied,setCopied]=useState(false);
-  return <button className="btn btn-secondary btn-sm" onClick={async()=>{if(await copyTextToClipboard(value)){setCopied(true);setTimeout(()=>setCopied(false),1800);}}}>{copied?'Copiado':'Copiar'} <span aria-hidden="true">{copied?'✓':'⧉'}</span></button>;
-}
 function Code({name,value}:{name:string,value:string}) {
-  return <div className="pv-code"><div className="pv-code-head"><span className="mono">{name}</span><Copy value={value}/></div><pre tabIndex={0}>{value}</pre></div>;
+  return <div className="pv-code"><div className="pv-code-head"><span className="mono">{name}</span><CopySnippetButton key={value} value={value} icon/></div><pre tabIndex={0}>{value}</pre></div>;
 }
 const examples=[
   {id:'cursor', name:'Cursor', desc:'Conecta tu editor a Bifrost mediante la API compatible con OpenAI.', file:'Cursor Settings → Models', steps:['Abre Cursor Settings y entra en Models.','Introduce tu API key de Bifrost y activa Override OpenAI Base URL.','Añade el identificador exacto del modelo en + Add Model.'], code:base},
@@ -27,6 +23,6 @@ export function DocsTab({admin=true}:{admin?:boolean}) {
   const item=examples.find(e=>e.id===selected)!;
   const groups=[['Editores',['cursor','zed','opencode']],['API y SDK',['curl','node','python','vision']],...(admin?[['Administración',['network']]]:[])];
   return <><header className="page-header"><div><h1 className="page-title">Documentación</h1><p className="page-subtitle">Conecta tus herramientas y aplicaciones a esta instancia de Bifrost.</p></div></header>
-  <section className="card pv-instance"><div><h2 className="card-title">URL de instancia <InfoTip text="URL base compatible con la API de OpenAI. Usa esta dirección en tu cliente."/></h2><p className="field-hint">Endpoint base de la API</p></div><div className="pv-url"><code>{base}</code><Copy value={base}/></div><span className="meta-tag verified">Compatible con OpenAI</span></section>
-  <section className="card pv-doc-layout"><nav aria-label="Guías de integración" className="pv-doc-nav">{groups.map(([label,ids])=><div key={String(label)} className="pv-nav-group"><span>{label}</span>{(ids as string[]).map(id=><button className={'pv-nav-btn '+(selected===id?'selected':'')} key={id} onClick={()=>setSelected(id)} aria-pressed={selected===id}>{examples.find(e=>e.id===id)?.name}<span aria-hidden="true">›</span></button>)}</div>)}</nav><article className="pv-doc-content"><div><h2>{item.name}</h2><p className="field-hint">{item.desc}</p></div><ol className="pv-steps">{item.steps.map(s=><li key={s}>{s}</li>)}</ol><Code name={item.file} value={item.code}/>{selected==='cursor'&&<div className="pv-model"><span className="field-hint">Identificador de ejemplo</span><div className="pv-url"><code>{model}</code><Copy value={model}/></div><p className="field-hint">Usa una URL pública HTTPS accesible desde Cursor.</p></div>}<div className="pv-note"><span className="meta-tag">API Key</span><span>Usa una llave <code>sk-bf-…</code> de Bifrost. Sustituye el modelo de ejemplo por un identificador exacto de Modelos que esté disponible para tu llave.</span></div></article></section></>;
+  <section className="card pv-instance"><div><h2 className="card-title">URL de instancia <InfoTip text="URL base compatible con la API de OpenAI. Usa esta dirección en tu cliente."/></h2><p className="field-hint">Endpoint base de la API</p></div><div className="pv-url"><code>{base}</code><CopySnippetButton key={base} value={base} icon/></div><span className="meta-tag verified">Compatible con OpenAI</span></section>
+  <section className="card pv-doc-layout"><nav aria-label="Guías de integración" className="pv-doc-nav">{groups.map(([label,ids])=><div key={String(label)} className="pv-nav-group"><span>{label}</span>{(ids as string[]).map(id=><button className={'pv-nav-btn '+(selected===id?'selected':'')} key={id} onClick={()=>setSelected(id)} aria-pressed={selected===id}>{examples.find(e=>e.id===id)?.name}<span aria-hidden="true">›</span></button>)}</div>)}</nav><article className="pv-doc-content"><div><h2>{item.name}</h2><p className="field-hint">{item.desc}</p></div><ol className="pv-steps">{item.steps.map(s=><li key={s}>{s}</li>)}</ol><Code name={item.file} value={item.code}/>{selected==='cursor'&&<div className="pv-model"><span className="field-hint">Identificador de ejemplo</span><div className="pv-url"><code>{model}</code><CopySnippetButton key={model} value={model} icon/></div><p className="field-hint">Usa una URL pública HTTPS accesible desde Cursor.</p></div>}<div className="pv-note"><span className="meta-tag">API Key</span><span>Usa una llave <code>sk-bf-…</code> de Bifrost. Sustituye el modelo de ejemplo por un identificador exacto de Modelos que esté disponible para tu llave.</span></div></article></section></>;
 }
