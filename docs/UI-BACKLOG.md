@@ -78,6 +78,10 @@ Registro vivo de tareas pendientes de interfaz (`panel/`) y decisiones de produc
 
 ---
 
+## Modelos manuales por proveedor
+
+Prioridad media. Para administradores, `POST /api/providers/:id/manual-models` agrega un identificador exacto con `{ modelId }` en proveedores con detección por API. `DELETE` sobre la misma URL con el mismo cuerpo retira el alta manual. Ambos devuelven `{ ok: true, fullId }`. La API marca los modelos manuales con `manual: true` en el catálogo y en el resultado de detección. Si el proveedor descubre el mismo ID, Bifrost mantiene una entrada y enriquece sus metadatos. Retirar el alta deja disponible el modelo si la detección vigente lo incluye. El alta es local y conserva el selector de salida y la visibilidad existentes. El administrador debe conocer las condiciones de los IDs ausentes. Si la API del proveedor reporta un ID que incumple las reglas gratuitas, se bloquea el alta con `409`. Una redetección desactiva el modelo manual si descubre que incumple esas reglas.
+
 ## UI-FUTURO — Decisiones en standby (NO implementar sin diseñar antes con el dueño)
 
 > **IMPORTANTE:** Ninguno de los siguientes puntos debe implementarse sin una definición de diseño y aprobación previa del dueño del repositorio.

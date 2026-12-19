@@ -3185,6 +3185,61 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
     });
   };
 
+  app.on(['POST', 'DELETE'], '/api/providers/:id/manual-models', async (c) => {
+    if (c.get('user').role !== 'admin') {
+      return c.json({ error: 'Admin privileges required.' }, 403);
+    }
+    const providerId = c.req.param('id');
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON request body.' }, 400);
+    }
+    const modelId = body && typeof body === 'object' && 'modelId' in body
+      ? body.modelId
+      : null;
+    if (typeof modelId !== 'string' || modelId.length < 1 || modelId.length > 256 ||
+        /[\s\u0000-\u001f\u007f]/u.test(modelId) || /^https?:/i.test(modelId)) {
+      return c.json({ error: 'Expected an exact model ID of 1 to 256 characters.' }, 400);
+    }
+    if (registry.isProviderDraining(providerId)) {
+      return c.json({ error: 'Provider is being removed.' }, 409);
+    }
+    const provider = db.prepare('SELECT models_source FROM providers WHERE id = ?').get(providerId);
+    if (!provider) return c.json({ error: 'Provider not found.' }, 404);
+    const fullId = `${providerId}/${modelId}`;
+    if (c.req.method === 'DELETE') {
+      const result = db.prepare(`
+        UPDATE models
+        SET manual = 0,
+            active = CASE WHEN detected = 1 THEN active ELSE 0 END,
+            is_free = CASE WHEN detected = 1 THEN is_free ELSE 0 END
+        WHERE provider_id = ? AND full_id = ? AND manual = 1
+      `).run(providerId, fullId);
+      if (!result.changes) return c.json({ error: 'Manual model not found.' }, 404);
+      return c.json({ ok: true, fullId });
+    }
+    if (provider.models_source !== 'api') {
+      return c.json({ error: 'Manual additions require an API-detected provider.' }, 409);
+    }
+    if (db.prepare(
+      'SELECT 1 FROM provider_model_rejections WHERE provider_id = ? AND model_id = ?',
+    ).get(providerId, modelId) || db.prepare(
+      'SELECT 1 FROM models WHERE full_id = ? AND detected = -1',
+    ).get(fullId)) {
+      return c.json({ error: 'The provider reported this model as ineligible for its free rules.' }, 409);
+    }
+    db.prepare(`
+      INSERT INTO models (
+        full_id, provider_id, model_id, name, first_seen_at, modalities_json,
+        capabilities_json, manual, detected
+      ) VALUES (?, ?, ?, ?, ?, '{"input":["text"],"output":["text"]}', '{}', 1, 0)
+      ON CONFLICT(full_id) DO UPDATE SET manual = 1, active = 1, is_free = 1
+    `).run(fullId, providerId, modelId, modelId, nowSeconds());
+    return c.json({ ok: true, fullId });
+  });
+
   app.post('/api/providers/:id/detect-models', async (c) => {
     const user = c.get('user');
     if (user.role !== 'admin') {

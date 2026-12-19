@@ -349,6 +349,7 @@ describe('Phase 2 Backend Acceptance Tests (HU-06, HU-06b, HU-06c, HU-07, HU-09,
       const masterKey = randomBytes(32);
 
       let catalogPhase: 1 | 2 = 1;
+      let manualModelBecomesPaid = false;
       let receivedAuthHeader = '';
 
       try {
@@ -429,6 +430,14 @@ describe('Phase 2 Backend Acceptance Tests (HU-06, HU-06b, HU-06c, HU-07, HU-09,
                     },
                   ];
 
+            if (manualModelBecomesPaid) {
+              models.push({
+                id: 'example/undetected:free',
+                name: 'Formerly undetected model',
+                pricing: { prompt: '0.01', completion: '0.01' },
+                endpoints: ['/api/v1/chat/completions'],
+              });
+            }
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ data: models }));
             return;
@@ -591,6 +600,45 @@ describe('Phase 2 Backend Acceptance Tests (HU-06, HU-06b, HU-06c, HU-07, HU-09,
           headers: { Cookie: adminCookie, 'Content-Type': 'application/json' },
           body: JSON.stringify({ label: 'Session 1', secret: 'sess-token-abcd' }),
         });
+
+        const manual = (method: 'POST' | 'DELETE', modelId: string) =>
+          app.request('/api/providers/openrouter/manual-models', {
+            method,
+            headers: { Cookie: adminCookie, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ modelId }),
+          });
+        const manualOnlyId = 'example/undetected:free';
+        const discoveredId = 'google/gemma-3-27b-it:free';
+        assert.equal((await manual('POST', manualOnlyId)).status, 200);
+        assert.equal((await manual('POST', discoveredId)).status, 200);
+        const afterManualSync = await app.request('/api/providers/openrouter/reload-models', {
+          method: 'POST',
+          headers: { Cookie: adminCookie },
+        });
+        assert.equal(afterManualSync.status, 200);
+        const synced = (await afterManualSync.json()) as {
+          models: Array<{ fullId: string; manual?: boolean }>;
+        };
+        assert.equal(synced.models.filter((m) => m.fullId === 'openrouter/' + discoveredId).length, 1);
+        assert.equal(synced.models.find((m) => m.fullId === 'openrouter/' + manualOnlyId)?.manual, true);
+        manualModelBecomesPaid = true;
+        const paidSync = await app.request('/api/providers/openrouter/reload-models', {
+          method: 'POST',
+          headers: { Cookie: adminCookie },
+        });
+        assert.equal(paidSync.status, 200);
+        const paidModelState = db.prepare('SELECT manual, active, is_free FROM models WHERE full_id = ?')
+          .get('openrouter/' + manualOnlyId);
+        assert.equal(paidModelState?.manual, 1);
+        assert.equal(paidModelState?.active, 0);
+        assert.equal(paidModelState?.is_free, 0);
+        assert.equal((await manual('POST', manualOnlyId)).status, 409);
+        assert.equal((await manual('DELETE', manualOnlyId)).status, 200);
+        assert.equal((await manual('DELETE', discoveredId)).status, 200);
+        const modelState = db.prepare('SELECT manual, active FROM models WHERE full_id = ?');
+        assert.equal(modelState.get('openrouter/' + manualOnlyId)?.active, 0);
+        assert.equal(modelState.get('openrouter/' + discoveredId)?.active, 1);
+        assert.equal(modelState.get('openrouter/' + discoveredId)?.manual, 0);
 
         const staticDetect = await app.request('/api/providers/local-adapter/detect-models', {
           method: 'POST',
