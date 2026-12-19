@@ -194,7 +194,7 @@ export const UsersTab: React.FC = () => {
     setEditResetMode(u.quotaResetMode);
     setEditEnforceStrict(Boolean(u.enforceStrictQuota));
     setEditModelSearch('');
-    const hasStar = u.allowedModels.includes('*') || u.allowedModels.length === 0;
+    const hasStar = u.allowedModels.includes('*');
     setEditWildcardAll(hasStar);
     setEditSelectedModels(hasStar ? [] : [...u.allowedModels]);
   }
@@ -239,7 +239,7 @@ export const UsersTab: React.FC = () => {
     }
 
     const allowedModels = editWildcardAll ? ['*'] : editSelectedModels;
-    if (!editWildcardAll && allowedModels.length === 0) {
+    if (!editWildcardAll && allowedModels.length === 0 && editingUser.allowedModels.length > 0) {
       setEditModalError('Selecciona al menos un modelo permitido para el usuario.');
       return;
     }
@@ -474,7 +474,8 @@ export const UsersTab: React.FC = () => {
                         return (
                           !q ||
                           m.fullId.toLowerCase().includes(q) ||
-                          m.name.toLowerCase().includes(q)
+                          m.name.toLowerCase().includes(q) ||
+                          m.providerId.toLowerCase().includes(q)
                         );
                       })
                       .map((m) => (
@@ -493,6 +494,7 @@ export const UsersTab: React.FC = () => {
                             }
                           />
                           <span className="mono">{m.fullId}</span>
+                          {m.isVirtualRoute ? <span className="meta-tag accent">Ruta</span> : null}
                         </label>
                       ))}
                   </div>
@@ -539,8 +541,7 @@ export const UsersTab: React.FC = () => {
               <tbody>
                 {users.map((u) => {
                   const isAdminRow = u.role === 'admin';
-                  const hasAllModels =
-                    isAdminRow || u.allowedModels.includes('*') || u.allowedModels.length === 0;
+                  const hasAllModels = isAdminRow || u.allowedModels.includes('*');
                   const usedToday = u.usedTokensToday ?? 0;
                   const usedTotal = u.usedTokens ?? 0;
                   const reqTotal = u.requestsCount ?? 0;
@@ -605,6 +606,8 @@ export const UsersTab: React.FC = () => {
                       <td>
                         {hasAllModels ? (
                           <span className="meta-tag verified">Todos (*)</span>
+                        ) : u.allowedModels.length === 0 ? (
+                          <span className="status-badge offline">Sin modelos</span>
                         ) : (
                           <span className="meta-tag accent">
                             {u.allowedModels.length}{' '}
@@ -841,6 +844,9 @@ export const UsersTab: React.FC = () => {
 
                 {!editWildcardAll ? (
                   <>
+                    {editSelectedModels.length === 0 && editingUser.allowedModels.length === 0 ? (
+                      <p className="field-hint">Este usuario no tiene modelos permitidos. Selecciona modelos si quieres concederle acceso.</p>
+                    ) : null}
                     <input
                       type="search"
                       className="input"
@@ -856,7 +862,8 @@ export const UsersTab: React.FC = () => {
                           return (
                             !q ||
                             m.fullId.toLowerCase().includes(q) ||
-                            m.name.toLowerCase().includes(q)
+                            m.name.toLowerCase().includes(q) ||
+                            m.providerId.toLowerCase().includes(q)
                           );
                         })
                         .map((m) => (
@@ -875,6 +882,7 @@ export const UsersTab: React.FC = () => {
                               }
                             />
                             <span className="mono">{m.fullId}</span>
+                            {m.isVirtualRoute ? <span className="meta-tag accent">Ruta</span> : null}
                           </label>
                         ))}
                     </div>

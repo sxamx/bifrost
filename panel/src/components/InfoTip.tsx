@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 interface InfoTipProps {
@@ -11,6 +11,8 @@ export const InfoTip: React.FC<InfoTipProps> = ({ text, label = 'M√°s informaci√
   const [hovered, setHovered] = useState(false);
   const [coords, setCoords] = useState<{ top: number; left: number; below: boolean } | null>(null);
   const btnRef = useRef<HTMLButtonElement | null>(null);
+  const bubbleRef = useRef<HTMLSpanElement | null>(null);
+  const tooltipId = useId();
 
   const visible = pinned || hovered;
 
@@ -18,16 +20,27 @@ export const InfoTip: React.FC<InfoTipProps> = ({ text, label = 'M√°s informaci√
     const el = btnRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
-    const vw = window.innerWidth || 360;
+    const vw = document.documentElement.clientWidth || window.innerWidth || 360;
     const margin = 12;
     const maxBubbleW = Math.min(260, vw - margin * 2);
     const halfW = maxBubbleW / 2;
     const centerX = rect.left + rect.width / 2;
     const clampedLeft = Math.max(margin + halfW, Math.min(vw - margin - halfW, centerX));
-    const below = rect.top < 110;
-    const top = below ? rect.bottom + 8 : rect.top - 8;
-    setCoords({ top, left: clampedLeft, below });
+    const height = bubbleRef.current?.getBoundingClientRect().height ?? 110;
+    const availableAbove = rect.top - margin - 8;
+    const availableBelow = window.innerHeight - rect.bottom - margin - 8;
+    const below = availableAbove < height && availableBelow > availableAbove;
+    const top = below
+      ? Math.max(margin, Math.min(rect.bottom + 8, window.innerHeight - margin - height))
+      : Math.min(window.innerHeight - margin, Math.max(rect.top - 8, margin + height));
+    setCoords((previous) => previous?.top === top && previous.left === clampedLeft && previous.below === below
+      ? previous : { top, left: clampedLeft, below });
   }, []);
+
+  const hasCoords = coords !== null;
+  useLayoutEffect(() => {
+    if (visible && hasCoords) updatePosition();
+  }, [visible, hasCoords, updatePosition]);
 
   useEffect(() => {
     if (!visible) return;
@@ -82,6 +95,7 @@ export const InfoTip: React.FC<InfoTipProps> = ({ text, label = 'M√°s informaci√
         className="info-tip-btn"
         aria-label={label}
         aria-expanded={visible}
+        aria-describedby={visible ? tooltipId : undefined}
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -114,6 +128,8 @@ export const InfoTip: React.FC<InfoTipProps> = ({ text, label = 'M√°s informaci√
       {visible && coords && typeof document !== 'undefined'
         ? createPortal(
             <span
+              ref={bubbleRef}
+              id={tooltipId}
               role="tooltip"
               className={`info-tip-portal${coords.below ? ' below' : ''}`}
               style={{
