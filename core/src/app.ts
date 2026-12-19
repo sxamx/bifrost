@@ -72,6 +72,7 @@ import {
   fetchAndMergeMarketplaceCatalog,
   isKnownUnapprovedMarketplaceId,
   listMarketplaceSources,
+  LOCAL_URL_PROVIDER_SOURCE_ID,
   readCachedOrBundledMarketplaceCatalog,
   stripMarketplaceWrapperFields,
   updateMarketplaceSource,
@@ -145,6 +146,7 @@ import {
   UpstreamSsrfError,
   assertSafeUpstreamUrlSync,
   safeFetch,
+  validateSafeUpstreamUrl,
 } from './ssrf.js';
 import { allowLocalOfficialUpstreams } from './url-security.js';
 import {
@@ -1847,7 +1849,7 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
 
     for (const row of targetRows) {
       const entry = catalogById.get(row.id);
-      if (!entry || !entry.updateAvailable) {
+      if (row.source_id === LOCAL_URL_PROVIDER_SOURCE_ID || !entry || !entry.updateAvailable) {
         skipped.push(row.id);
         continue;
       }
@@ -2022,6 +2024,56 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
       skipped,
       providers,
     });
+  });
+
+  app.post('/api/providers/local-url', async (c) => {
+    if (c.get('user').role !== 'admin') {
+      return c.json({ error: 'Admin privileges required.' }, 403);
+    }
+
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON request body.' }, 400);
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return c.json({ error: 'Invalid provider details.' }, 400);
+    }
+    const { id, name, baseUrl } = raw as Record<string, unknown>;
+    if (typeof id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(id) || id === 'route' ||
+        typeof name !== 'string' || !name.trim() || name.trim().length > 100 ||
+        typeof baseUrl !== 'string' || baseUrl.length > 2048) {
+      return c.json({ error: 'Expected a valid provider ID, name and base URL.' }, 400);
+    }
+    const destination = await validateSafeUpstreamUrl(baseUrl.trim(), {
+      mode: 'official-json',
+      allowLocalhost: allowLocalhostUpstreamsForTests,
+      dnsLookup,
+    });
+    if (!destination.allowed || !destination.normalizedUrl) {
+      return c.json({ error: 'Provider base URL rejected by upstream safety checks.' }, 400);
+    }
+    const parsed = new URL(destination.normalizedUrl);
+    if (parsed.search || parsed.hash) {
+      return c.json({ error: 'Provider base URL cannot include a query string or fragment.' }, 400);
+    }
+    const result = await handleInstallProvider({
+      sourceId: LOCAL_URL_PROVIDER_SOURCE_ID,
+      manifest: {
+        schemaVersion: '1.0',
+        id,
+        name: name.trim(),
+        baseUrl: parsed.href.replace(/\/+$/, ''),
+        packageType: 'official-json',
+        category: 'official-api',
+        auth: { type: 'bearer', header: 'Authorization' },
+        modelsSource: 'api',
+        modelsEndpoint: '/models',
+        freeRule: { priceZeroPaths: ['pricing.prompt', 'pricing.completion'] },
+      },
+    }, false);
+    return c.json(result.payload, result.status);
   });
 
   app.post('/api/providers', async (c) => {

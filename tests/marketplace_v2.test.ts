@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,6 +13,7 @@ import {
   openDatabase,
 } from '../core/src/db.js';
 import { computeManifestHash } from '../core/src/marketplace.js';
+import { createOfflineFetch } from './helpers/test-app.js';
 
 function makeTempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'bifrost-marketplace-v2-test-'));
@@ -24,6 +26,75 @@ function extractCookieHeader(res: Response): string {
 }
 
 describe('HU-42 — Multi-Repo Marketplace, Versioning & In-Place Manifest Updates', () => {
+  it('installs a local URL provider without taking updates from a matching catalog ID', async () => {
+    const db = openDatabase(':memory:');
+    try {
+      const app = createApp({
+        db,
+        masterKey: randomBytes(32),
+        fetchImpl: createOfflineFetch(async (input) => {
+          if (String(input) === 'https://example.test/v1/models') {
+            return Response.json({ data: [
+              { id: 'unpriced' },
+              { id: 'paid', pricing: { prompt: '1', completion: '0' } },
+            ] });
+          }
+          return undefined;
+        }),
+        dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+      });
+      const setup = await app.request('/api/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'admin', password: 'local-provider-test-password' }),
+      });
+      const headers = {
+        Cookie: extractCookieHeader(setup),
+        'Content-Type': 'application/json',
+      };
+      const add = (baseUrl: string) => app.request('/api/providers/local-url', {
+        method: 'POST', headers,
+        body: JSON.stringify({ id: 'openrouter', name: 'Local Test Provider', baseUrl }),
+      });
+      assert.equal((await add('https://127.0.0.1/v1')).status, 400);
+      assert.equal((await add('https://example.test/v1?secret=unused')).status, 400);
+      assert.equal((await add('https://example.test/v1')).status, 201);
+      assert.equal((await add('https://example.test/v1')).status, 409);
+      const addKey = await app.request('/api/providers/openrouter/keys', {
+        method: 'POST', headers,
+        body: JSON.stringify({ label: 'Local test', secret: 'fixture-key', egressMode: 'none' }),
+      });
+      assert.equal(addKey.status, 201);
+      assert.equal(db.prepare('SELECT status FROM provider_keys').get()?.status, 'no_node');
+      await app.request('/api/providers/openrouter/keys', {
+        method: 'POST', headers,
+        body: JSON.stringify({ label: 'Detection fixture', secret: 'fixture-key-2', egressMode: 'direct' }),
+      });
+      const detection = await app.request('/api/providers/openrouter/detect-models', {
+        method: 'POST', headers,
+      });
+      assert.equal(detection.status, 200);
+      assert.deepEqual((await detection.json() as { models: unknown[] }).models, []);
+      const addManual = (modelId: string) => app.request('/api/providers/openrouter/manual-models', {
+        method: 'POST', headers, body: JSON.stringify({ modelId }),
+      });
+      assert.equal((await addManual('unpriced')).status, 200);
+      assert.equal((await addManual('paid')).status, 409);
+      const response = await app.request('/api/marketplace/update-installed', {
+        method: 'POST', headers,
+        body: JSON.stringify({ providerId: 'openrouter', confirmSensitiveChange: true }),
+      });
+      assert.equal(response.status, 200);
+      const updated = (await response.json()) as { skipped: string[] };
+      assert.ok(updated.skipped.includes('openrouter'));
+      const saved = db.prepare('SELECT source_id, schema_json FROM providers').get();
+      assert.equal(saved?.source_id, 'local-url');
+      assert.equal(JSON.parse(String(saved?.schema_json)).baseUrl, 'https://example.test/v1');
+    } finally {
+      db.close();
+    }
+  });
+
   it('starts with official source disabled (opt-in) on fresh DB and returns empty catalog + recommended source', async () => {
     const tmpDir = makeTempDir();
     let db: ReturnType<typeof openDatabase> | null = null;

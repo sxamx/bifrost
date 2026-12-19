@@ -1,3 +1,4 @@
+import { LOCAL_URL_PROVIDER_SOURCE_ID } from './marketplace.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { normalizeLogoSlug } from './catalog/logos.js';
 import {
@@ -836,7 +837,18 @@ export async function syncProviderModels(options: {
       if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
       const rec = item as Record<string, unknown>;
       if (!matchesFreeRule(rec, manifest.freeRule)) {
-        if (typeof rec.id === 'string' && rec.id.trim()) rejectedIds.add(rec.id.trim());
+        const freeRule = manifest.freeRule;
+        const localWithIncompletePricing = providerRow.source_id === LOCAL_URL_PROVIDER_SOURCE_ID &&
+          freeRule?.priceZeroPaths?.some((field) => getByDottedPath(rec, field) === undefined) &&
+          matchesFreeRule(rec, {
+            ...freeRule,
+            priceZeroPaths: freeRule.priceZeroPaths.filter(
+              (field) => getByDottedPath(rec, field) !== undefined,
+            ),
+          });
+        if (!localWithIncompletePricing && typeof rec.id === 'string' && rec.id.trim()) {
+          rejectedIds.add(rec.id.trim());
+        }
         continue;
       }
 
