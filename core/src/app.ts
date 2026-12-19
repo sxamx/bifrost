@@ -1,3 +1,4 @@
+import { getRetentionPolicy, parseRetentionPolicy, previewRetention, setRetentionPolicy } from './retention.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -4576,6 +4577,42 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
     });
 
     return c.json(result);
+  });
+
+  app.get('/api/system/retention', (c) => {
+    if (c.get('user').role !== 'admin') return c.json({ error: 'Admin privileges required.' }, 403);
+    return c.json({ policy: getRetentionPolicy(db) });
+  });
+
+  app.on(['POST', 'PUT'], '/api/system/retention', async (c) => {
+    if (c.get('user').role !== 'admin') return c.json({ error: 'Admin privileges required.' }, 403);
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON request body.' }, 400);
+    }
+    const policy = parseRetentionPolicy(body);
+    if (!policy) return c.json({ error: 'Expected retention days of 30, 90, 120, 365 or null.' }, 400);
+
+    const nowSec = nowSeconds();
+    if (c.req.method === 'POST') {
+      return c.json({ policy, previewedAt: nowSec, ...previewRetention(db, policy, nowSec) });
+    }
+    const { previewedAt, usageRows, systemRows, confirm } = body as Record<string, unknown>;
+    const finiteRetention = policy.usageDays !== null || policy.systemDays !== null;
+    if (finiteRetention) {
+      if (confirm !== true || typeof previewedAt !== 'number' || !Number.isSafeInteger(previewedAt) ||
+          previewedAt > nowSec || previewedAt < nowSec - 300) {
+        return c.json({ error: 'A recent preview and explicit confirmation are required.' }, 409);
+      }
+      const preview = previewRetention(db, policy, previewedAt);
+      if (usageRows !== preview.usageRows || systemRows !== preview.systemRows) {
+        return c.json({ error: 'The affected records have changed. Refresh the preview.' }, 409);
+      }
+    }
+    setRetentionPolicy(db, policy);
+    return c.json({ policy });
   });
 
   app.get('/api/logs', (c) => {

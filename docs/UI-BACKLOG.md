@@ -100,6 +100,11 @@ Prioridad media. Para administradores, `POST /api/providers/:id/manual-models` a
 ## Proveedores por URL base
 
 Prioridad media. Para administradores, `POST /api/providers/local-url` con `{ id, name, baseUrl }` devuelve `201 { provider }`. Las fichas usan API OpenAI compatible y origen `local-url`. El alta no consulta el endpoint del proveedor; valida el destino por DNS. Un ID existente devuelve `409`. Registrar la clave en el flujo de claves existente enviando `egressMode: 'none'`. La detección por `/models` exige precios declarados en cero. Para endpoints sin esos metadatos, usar el alta manual de #143. Las fichas locales no se actualizan desde el marketplace.
+## Retención de uso y logs
+
+Solo administradores. `GET /api/system/retention` devuelve `{ policy: { usageDays, systemDays } }`. Usar 30, 90, 120 o 365 días, o `null` para ilimitado. `POST` sobre esa URL previsualiza los registros afectados por una política. `PUT` guarda la política con `{ usageDays, systemDays, previewedAt, usageRows, systemRows, confirm: true }` para plazos finitos. Si la previsualización expiró o cambió, devuelve `409`. La previsualización dura cinco minutos.
+
+El mantenimiento purga en lotes de hasta 5.000 filas por categoría con fecha anterior al corte. Las dos políticas empiezan en ilimitado. La retención vive en la instancia y no activa el borrado en otro despliegue al restaurar un respaldo. El historial de ejecuciones de rutas queda fuera de este ajuste.
 
 ## UI-FUTURO — Decisiones en standby (NO implementar sin diseñar antes con el dueño)
 
