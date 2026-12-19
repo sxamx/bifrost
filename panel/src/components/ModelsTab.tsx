@@ -308,7 +308,7 @@ interface ModelsTabProps {
   initialModelFullId?: string | null;
   onInitialModelConsumed?: () => void;
   onNavigateCompare?: () => void;
-  onNavigatePlayground?: () => void;
+  onNavigatePlayground?: (modelFullId: string) => void;
 }
 
 type CapabilityFilter = 'all' | 'tools' | 'reasoning' | 'structured' | 'multimodal';
@@ -636,6 +636,7 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
 
   /* DETAIL VIEW (HU-14, HU-14b, HU-14c, HU-15, HU-16) */
   if (selectedFullId && detailModel) {
+    const canTryInPlayground = models.some((model) => model.fullId === detailModel.fullId && model.active !== false && !model.disabledByAdmin);
     const inputMods = detailModel.modalities?.input?.join(', ') || 'text';
     const outputMods = detailModel.modalities?.output?.join(', ') || 'text';
 
@@ -671,7 +672,9 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                onClick={onNavigatePlayground}
+                disabled={!canTryInPlayground}
+                title={!canTryInPlayground ? 'Este modelo no está activo en tu catálogo.' : undefined}
+                onClick={() => onNavigatePlayground(detailModel.fullId)}
               >
                 Probar en Playground →
               </button>

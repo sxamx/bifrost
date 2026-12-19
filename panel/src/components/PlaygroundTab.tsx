@@ -229,7 +229,15 @@ function advanceUtf16Index(target: string, currentIndex: number, step: number): 
   return next;
 }
 
-export const PlaygroundTab: React.FC = () => {
+interface PlaygroundTabProps {
+  initialModelFullId?: string | null;
+  onInitialModelConsumed?: () => void;
+}
+
+export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
+  initialModelFullId,
+  onInitialModelConsumed,
+}) => {
   const [models, setModels] = useState<ProviderModelItem[]>([]);
   const [disabledModelsMap, setDisabledModelsMap] = useState<Record<string, ProviderModelItem>>({});
   const [modelsLoading, setModelsLoading] = useState(true);
@@ -240,7 +248,7 @@ export const PlaygroundTab: React.FC = () => {
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [activeChatInProgress, setActiveChatInProgress] = useState(false);
   const [loadingChatId, setLoadingChatId] = useState<string | null>(null);
-  const [creatingChat, setCreatingChat] = useState(false);
+  const [creatingChat, setCreatingChat] = useState(Boolean(initialModelFullId));
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth > 940 : true
@@ -256,7 +264,7 @@ export const PlaygroundTab: React.FC = () => {
   const [modalError, setModalError] = useState<string | null>(null);
 
   // Configuration Panel State (persisted encrypted per chat in HU-43b)
-  const [selectedModel, setSelectedModel] = useState('');
+  const [selectedModel, setSelectedModel] = useState(initialModelFullId ?? '');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(DEFAULT_REASONING_EFFORT);
   const [temperature, setTemperature] = useState(DEFAULT_TEMPERATURE);
   const [maxTokensInput, setMaxTokensInput] = useState(String(DEFAULT_MAX_TOKENS));
@@ -287,6 +295,8 @@ export const PlaygroundTab: React.FC = () => {
   const loadChatReqIdRef = useRef(0);
   const isMountedRef = useRef(true);
   const activeChatIdRef = useRef<string | null>(null);
+  const initialModelRef = useRef(initialModelFullId);
+  const createChatInFlightRef = useRef(false);
   const streamAbortRef = useRef<AbortController | null>(null);
   const settingsDebounceRef = useRef<number | null>(null);
   const bgPollTimerRef = useRef<number | null>(null);
@@ -541,6 +551,7 @@ export const PlaygroundTab: React.FC = () => {
 
   const loadChatDetail = useCallback(
     async (chatId: string, activeModels?: ProviderModelItem[]) => {
+      if (createChatInFlightRef.current) return;
       // Allow switching away freely while another chat streams; backend continues persisting it
       if (activeChatIdRef.current !== chatId) {
         abortLocalStream();
@@ -625,7 +636,8 @@ export const PlaygroundTab: React.FC = () => {
         }
         setModels(activeModels);
         setDisabledModelsMap(disabledMap);
-        if (activeModels.length > 0) {
+        const requestedModel = initialModelRef.current;
+        if (!requestedModel && activeModels.length > 0) {
           setSelectedModel((prev) =>
             prev && (activeModels.some((m) => m.fullId === prev) || Boolean(disabledMap[prev]))
               ? prev
@@ -634,16 +646,24 @@ export const PlaygroundTab: React.FC = () => {
         }
         setModelsLoading(false);
 
-        if (chatsRes.status === 'fulfilled') {
-          const sorted = [...chatsRes.value].sort((a, b) => b.updatedAt - a.updatedAt);
-          setChats(sorted);
-          setChatsLoading(false);
-          if (sorted.length > 0) {
-            await loadChatDetail(sorted[0].id, activeModels);
+        const sorted = chatsRes.status === 'fulfilled'
+          ? [...chatsRes.value].sort((a, b) => b.updatedAt - a.updatedAt)
+          : [];
+        setChats(sorted);
+        setChatsLoading(false);
+
+        if (requestedModel) {
+          initialModelRef.current = null;
+          onInitialModelConsumed?.();
+          setSelectedModel(requestedModel);
+          if (!activeModels.some((model) => model.fullId === requestedModel)) {
+            setCreatingChat(false);
+            setHistoryError('El modelo solicitado ya no está disponible. Selecciona otro modelo activo.');
+            return;
           }
-        } else {
-          setChats([]);
-          setChatsLoading(false);
+          await createChatForModel(requestedModel);
+        } else if (sorted.length > 0) {
+          await loadChatDetail(sorted[0].id, activeModels);
         }
       }
     );
@@ -684,6 +704,7 @@ export const PlaygroundTab: React.FC = () => {
 
   const canAttachMoreImages =
     !sending &&
+    !creatingChat &&
     !processingImages &&
     !activeChatInProgress &&
     !isSelectedModelDisabled &&
@@ -693,6 +714,7 @@ export const PlaygroundTab: React.FC = () => {
   async function handleAddImageFiles(rawFiles: FileList | File[]) {
     if (
       processingImagesRef.current ||
+      creatingChat ||
       sending ||
       activeChatInProgress ||
       isSelectedModelDisabled ||
@@ -882,6 +904,7 @@ export const PlaygroundTab: React.FC = () => {
   }
 
   function handleModelChange(nextModel: string) {
+    if (creatingChat || createChatInFlightRef.current) return;
     setSelectedModel(nextModel);
     if (activeChatId) {
       persistChatConfig(activeChatId, nextModel, buildCurrentSettings(), 0);
@@ -953,22 +976,31 @@ export const PlaygroundTab: React.FC = () => {
   }
 
   async function handleCreateNewChat() {
-    if (creatingChat) return;
+    if (creatingChat || modelsLoading || chatsLoading) return;
+    await createChatForModel(selectedModel || null);
+  }
+
+  async function createChatForModel(modelFullId: string | null) {
+    if (createChatInFlightRef.current) return;
+    createChatInFlightRef.current = true;
     abortLocalStream();
     stopBackgroundPolling();
     clearSettingsDebounce();
+    loadChatReqIdRef.current += 1;
+    setLoadingChatId(null);
     setCreatingChat(true);
     setHistoryError(null);
     setChatError(null);
     try {
       const created = await api.createPlaygroundChat({
-        modelFullId: selectedModel || null,
+        modelFullId,
         settings: buildCurrentSettings(),
       });
       if (!isMountedRef.current) return;
       setChats((prev) => upsertChatSummary(prev, created));
       setActiveChatId(created.id);
       activeChatIdRef.current = created.id;
+      setSelectedModel(modelFullId ?? '');
       setActiveChatInProgress(false);
       setTurns([]);
       setPromptInput('');
@@ -985,6 +1017,7 @@ export const PlaygroundTab: React.FC = () => {
         err instanceof ApiError ? err.message : 'No se pudo crear una nueva conversación.'
       );
     } finally {
+      createChatInFlightRef.current = false;
       if (isMountedRef.current) setCreatingChat(false);
     }
   }
@@ -1093,6 +1126,8 @@ export const PlaygroundTab: React.FC = () => {
     if (
       (!cleanPrompt && attachmentsToSend.length === 0) ||
       !selectedModel ||
+      creatingChat ||
+      createChatInFlightRef.current ||
       isSelectedModelDisabled ||
       sending ||
       processingImages ||
@@ -1429,7 +1464,7 @@ export const PlaygroundTab: React.FC = () => {
           <button
             type="button"
             className="btn btn-primary btn-sm"
-            disabled={creatingChat}
+            disabled={creatingChat || modelsLoading || chatsLoading}
             onClick={() => void handleCreateNewChat()}
           >
             {creatingChat ? 'Creando…' : '+ Nuevo chat'}
@@ -1453,6 +1488,7 @@ export const PlaygroundTab: React.FC = () => {
                 type="button"
                 className="btn btn-ghost btn-sm"
                 style={{ fontSize: '0.75rem', padding: '2px 7px', color: 'var(--err)' }}
+                disabled={creatingChat}
                 onClick={() => setClearModalOpen(true)}
                 title="Borrar todo tu historial de conversaciones"
               >
@@ -1497,14 +1533,15 @@ export const PlaygroundTab: React.FC = () => {
                     key={chat.id}
                     className={`pg-chat-item${isActive ? ' active' : ''}`}
                     role="button"
-                    tabIndex={0}
+                    tabIndex={creatingChat ? -1 : 0}
+                    aria-disabled={creatingChat}
                     onClick={() => {
-                      if (!isRenaming) {
+                      if (!isRenaming && !creatingChat) {
                         void loadChatDetail(chat.id);
                       }
                     }}
                     onKeyDown={(e) => {
-                      if (!isRenaming && (e.key === 'Enter' || e.key === ' ')) {
+                      if (!isRenaming && !creatingChat && (e.key === 'Enter' || e.key === ' ')) {
                         e.preventDefault();
                         void loadChatDetail(chat.id);
                       }
@@ -1565,6 +1602,7 @@ export const PlaygroundTab: React.FC = () => {
                               className="pg-chat-icon-btn"
                               aria-label={`Renombrar ${chat.title}`}
                               title="Renombrar conversación"
+                              disabled={creatingChat}
                               onClick={(e) => startRename(chat, e)}
                             >
                               <svg
@@ -1588,6 +1626,7 @@ export const PlaygroundTab: React.FC = () => {
                               className="pg-chat-icon-btn danger"
                               aria-label={`Eliminar ${chat.title}`}
                               title="Eliminar conversación"
+                              disabled={creatingChat}
                               onClick={() => setChatToDelete(chat)}
                             >
                               <svg
@@ -1716,7 +1755,7 @@ export const PlaygroundTab: React.FC = () => {
                     style={{ padding: '6px 32px 6px 10px', fontSize: '0.83rem' }}
                     value={selectedModel}
                     onChange={(e) => handleModelChange(e.target.value)}
-                    disabled={sending || activeChatInProgress}
+                    disabled={creatingChat || sending || activeChatInProgress}
                   >
                     {isSelectedModelDisabled ? (
                       <option value={selectedModel}>
@@ -1817,7 +1856,7 @@ export const PlaygroundTab: React.FC = () => {
                       className="input"
                       style={!supportsReasoning ? { cursor: 'not-allowed' } : undefined}
                       value={supportsReasoning ? reasoningEffort : 'none'}
-                      disabled={sending || activeChatInProgress || !supportsReasoning}
+                      disabled={creatingChat || sending || activeChatInProgress || !supportsReasoning}
                       onChange={(e) => handleReasoningChange(e.target.value as ReasoningEffort)}
                     >
                       {!supportsReasoning ? (
@@ -1851,7 +1890,7 @@ export const PlaygroundTab: React.FC = () => {
                       max={2}
                       step={0.1}
                       value={temperature}
-                      disabled={sending || activeChatInProgress}
+                      disabled={creatingChat || sending || activeChatInProgress}
                       onChange={(e) => handleTemperatureChange(Number(e.target.value))}
                       style={{ accentColor: 'var(--accent)', cursor: 'pointer', marginTop: 6 }}
                     />
@@ -1869,7 +1908,7 @@ export const PlaygroundTab: React.FC = () => {
                       step={64}
                       className="input mono"
                       value={maxTokensInput}
-                      disabled={sending || activeChatInProgress}
+                      disabled={creatingChat || sending || activeChatInProgress}
                       onChange={(e) => handleMaxTokensChange(e.target.value)}
                       onBlur={handleMaxTokensBlur}
                     />
@@ -1894,7 +1933,7 @@ export const PlaygroundTab: React.FC = () => {
                         : 'Sin instrucción de sistema (se enviará sin mensaje system)…'
                     }
                     value={systemPrompt}
-                    disabled={sending || activeChatInProgress}
+                    disabled={creatingChat || sending || activeChatInProgress}
                     onChange={(e) => handleSystemPromptChange(e.target.value)}
                   />
                   {systemPrompt.trim().length === 0 ? (
@@ -1903,7 +1942,7 @@ export const PlaygroundTab: React.FC = () => {
                         <input
                           type="checkbox"
                           checked={useDefaultSystemPrompt}
-                          disabled={sending || activeChatInProgress}
+                          disabled={creatingChat || sending || activeChatInProgress}
                           onChange={(e) => setUseDefaultSystemPrompt(e.target.checked)}
                         />
                         <span>Usar prompt anti-alucinación por defecto si está vacío</span>
@@ -1954,10 +1993,10 @@ export const PlaygroundTab: React.FC = () => {
             className="chat-messages-scroll"
             onScroll={handleChatScroll}
           >
-            {loadingChatId ? (
+            {loadingChatId || creatingChat ? (
               <div className="empty-state" style={{ margin: 'auto 0' }}>
                 <div className="spinner" aria-hidden="true" />
-                <p className="field-hint">Descifrando conversación…</p>
+                <p className="field-hint">{creatingChat ? 'Creando conversación…' : 'Descifrando conversación…'}</p>
               </div>
             ) : turns.length === 0 && streamingContent === null && !activeChatInProgress ? (
               <div className="empty-state" style={{ margin: 'auto 0' }}>
@@ -2151,7 +2190,7 @@ export const PlaygroundTab: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
-                  disabled={sending || activeChatInProgress}
+                  disabled={creatingChat || sending || activeChatInProgress}
                   onClick={() => handleModelChange(fallbackVisionModel.fullId)}
                 >
                   Usar {fallbackVisionModel.name}
@@ -2250,6 +2289,7 @@ export const PlaygroundTab: React.FC = () => {
                 pendingAttachments.length > 0 ? ' has-files' : ''
               }`}
               disabled={
+                creatingChat ||
                 sending ||
                 processingImages ||
                 activeChatInProgress ||
@@ -2300,7 +2340,7 @@ export const PlaygroundTab: React.FC = () => {
                       : 'Escribe tu prompt, pega imágenes (Ctrl+V) o arrástralas aquí…'
               }
               value={promptInput}
-              disabled={sending || activeChatInProgress || models.length === 0 || isSelectedModelDisabled}
+              disabled={creatingChat || sending || activeChatInProgress || models.length === 0 || isSelectedModelDisabled}
               onChange={(e) => setPromptInput(e.target.value)}
               onPaste={handleComposerPaste}
               onKeyDown={(e) => {
@@ -2323,6 +2363,7 @@ export const PlaygroundTab: React.FC = () => {
                 type="submit"
                 className="btn btn-primary"
                 disabled={
+                  creatingChat ||
                   activeChatInProgress ||
                   processingImages ||
                   models.length === 0 ||

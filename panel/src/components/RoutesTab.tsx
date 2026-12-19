@@ -216,6 +216,7 @@ function RoutesWorkspace({
   const [nodeOutcomes, setNodeOutcomes] = useState<Record<string, RoutingFlowSimulationOutcome>>(
     {},
   );
+  const simulationInFlight = useRef(false);
   const [simulation, setSimulation] = useState<RoutingFlowSimulationResult | null>(null);
   const [connection, setConnection] = useState({
     sourceNodeId: '',
@@ -604,7 +605,8 @@ function RoutesWorkspace({
     });
   };
   const runSimulation = async () => {
-    if (busy || dirty || isNew || !hasDraft) return;
+    if (busy || simulationInFlight.current || dirty || isNew || !hasDraft) return;
+    simulationInFlight.current = true;
     setBusy(true);
     setOperationError('');
     setSimulation(null);
@@ -616,8 +618,14 @@ function RoutesWorkspace({
     } catch (error) {
       setOperationError(errorMessage(error));
     } finally {
+      simulationInFlight.current = false;
       setBusy(false);
     }
+  };
+  const changeNodeOutcome = (nodeId: string, outcome: RoutingFlowSimulationOutcome) => {
+    if (busy || simulationInFlight.current) return;
+    setNodeOutcomes((previous) => ({ ...previous, [nodeId]: outcome }));
+    setSimulation(null);
   };
   const copy = async () => {
     if (!(await copyTextToClipboard('route/' + draft.slug))) {
@@ -1498,14 +1506,9 @@ function RoutesWorkspace({
                     <select
                       className="input"
                       id="rp-scenario"
+                      disabled={busy}
                       value={nodeOutcomes[draft.entryNodeId] ?? 'ok'}
-                      onChange={(e) => {
-                        setNodeOutcomes((prev) => ({
-                          ...prev,
-                          [draft.entryNodeId]: e.target.value as RoutingFlowSimulationOutcome,
-                        }));
-                        setSimulation(null);
-                      }}
+                      onChange={(e) => changeNodeOutcome(draft.entryNodeId, e.target.value as RoutingFlowSimulationOutcome)}
                     >
                       {Object.entries(outcomes).map(([value, label]) => (
                         <option key={value} value={value}>
@@ -1527,14 +1530,9 @@ function RoutesWorkspace({
                             <select
                               className="input"
                               id={`rp-simulation-${n.id}`}
+                              disabled={busy}
                               value={nodeOutcomes[n.id] ?? 'ok'}
-                              onChange={(e) => {
-                                setNodeOutcomes((prev) => ({
-                                  ...prev,
-                                  [n.id]: e.target.value as RoutingFlowSimulationOutcome,
-                                }));
-                                setSimulation(null);
-                              }}
+                              onChange={(e) => changeNodeOutcome(n.id, e.target.value as RoutingFlowSimulationOutcome)}
                             >
                               {Object.entries(outcomes).map(([value, label]) => (
                                 <option key={value} value={value}>

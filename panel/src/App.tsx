@@ -200,6 +200,10 @@ export const App: React.FC = () => {
     'installed' | 'marketplace' | 'local-json' | undefined
   >(undefined);
   const [targetModelFullId, setTargetModelFullId] = useState<string | null>(null);
+  const [targetPlaygroundModelFullId, setTargetPlaygroundModelFullId] = useState<string | null>(null);
+  useEffect(() => {
+    if (activeTab !== 'playground') setTargetPlaygroundModelFullId(null);
+  }, [activeTab]);
   const [targetProviderId, setTargetProviderId] = useState<string | null>(null);
   const [guestInfoModalOpen, setGuestInfoModalOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -618,6 +622,7 @@ export const App: React.FC = () => {
       setAutoFocusKeyInput(false);
       setProvidersSubView(undefined);
       setTargetModelFullId(null);
+      setTargetPlaygroundModelFullId(null);
       setTargetProviderId(null);
       setCopiedTopUrl(false);
       setWorkspaceVersion((v) => v + 1);
@@ -1050,7 +1055,10 @@ export const App: React.FC = () => {
             initialModelFullId={targetModelFullId}
             onInitialModelConsumed={() => setTargetModelFullId(null)}
             onNavigateCompare={() => setActiveTab('compare')}
-            onNavigatePlayground={() => setActiveTab('playground')}
+            onNavigatePlayground={(fullId) => {
+              setTargetPlaygroundModelFullId(fullId);
+              selectSection('playground');
+            }}
           />
         ) : null}
 
@@ -1065,7 +1073,13 @@ export const App: React.FC = () => {
           />
         ) : null}
 
-        {activeTab === 'playground' ? <PlaygroundTab key={`pg-${workspaceVersion}`} /> : null}
+        {activeTab === 'playground' ? (
+          <PlaygroundTab
+            key={`pg-${workspaceVersion}`}
+            initialModelFullId={targetPlaygroundModelFullId}
+            onInitialModelConsumed={() => setTargetPlaygroundModelFullId(null)}
+          />
+        ) : null}
 
         {activeTab === 'metrics' ? (
           <MetricsTab
