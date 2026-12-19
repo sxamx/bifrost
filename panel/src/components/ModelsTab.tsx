@@ -701,7 +701,13 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
                   <span className="meta-tag">
                     {detailModel.providerName || detailModel.providerId}
                   </span>
-                  {detailModel.firstSeenAt ? (
+                  {detailModel.isVirtualRoute ? (
+                    <span className="meta-tag accent">Ruta virtual{detailModel.routeNodeCount !== undefined ? ` · ${detailModel.routeNodeCount} ${detailModel.routeNodeCount === 1 ? 'modelo' : 'modelos'}` : ''}</span>
+                  ) : null}
+                  {detailModel.isVirtualRoute && detailModel.available === false ? (
+                    <span className="status-badge offline">Sin disponibilidad</span>
+                  ) : null}
+                  {detailModel.firstSeenAt && !detailModel.isVirtualRoute ? (
                     <span
                       className="meta-tag"
                       title="Fecha UTC en la que Bifrost detectó este modelo por primera vez"
@@ -755,12 +761,24 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
             </div>
           </div>
 
+          {detailModel.isVirtualRoute ? (
+            <div className="route-model-detail">
+              {detailModel.routeDescription ? <p className="field-hint">{detailModel.routeDescription}</p> : null}
+              <strong>Modelos de la ruta</strong>
+              <div className="route-model-detail-list">
+                {(detailModel.routeModels ?? []).map((id) => (
+                  <button key={id} className="btn btn-secondary btn-sm mono" onClick={() => void openModelDetail(id)}>{id}</button>
+                ))}
+              </div>
+              <p className="field-hint">Las capacidades y los límites mostrados se agregan de los modelos de la ruta. El modelo finalmente utilizado depende del recorrido.</p>
+            </div>
+          ) : null}
           <div
             className="kpi-grid-5"
             style={{ marginTop: 18, paddingTop: 16, borderTop: '1px solid var(--line)' }}
           >
             <div>
-              <span className="kpi-label">Ventana de contexto</span>
+              <span className="kpi-label">{detailModel.isVirtualRoute ? 'Contexto máximo de la ruta' : 'Ventana de contexto'}</span>
               <div className="mono" style={{ fontWeight: 700, fontSize: '1.05rem', marginTop: 4 }}>
                 {formatContextTokens(detailModel.contextLength)}
               </div>
@@ -784,9 +802,9 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
               </div>
             </div>
             <div>
-              <span className="kpi-label">Fecha de lanzamiento</span>
+              <span className="kpi-label">{detailModel.isVirtualRoute ? 'Fecha de creación' : 'Fecha de lanzamiento'}</span>
               <div className="mono" style={{ fontWeight: 700, fontSize: '0.92rem', marginTop: 4 }}>
-                {formatReleaseDate(detailModel)}
+                {detailModel.isVirtualRoute ? (detailModel.firstSeenAt ? formatFirstSeenUtc(detailModel.firstSeenAt) : '—') : formatReleaseDate(detailModel)}
               </div>
             </div>
           </div>
@@ -813,12 +831,12 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
         <ModelTelemetryBlock model={detailModel} />
 
         {/* 4-Source Public Benchmarks (HU-14c) */}
-        <ModelBenchmarksPanel
+        {!detailModel.isVirtualRoute && <ModelBenchmarksPanel
           fullId={detailModel.fullId}
           modelName={detailModel.name}
           allModels={models}
           onSelectPeerModel={(targetId) => void openModelDetail(targetId)}
-        />
+        />}
 
         <footer className="bench-attribution-footer">
           <span>
@@ -1016,7 +1034,11 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
                           }}
                         >
                           <span>{model.providerName || model.providerId}</span>
-                          {model.hasCatalogInfo ? (
+                          {model.isVirtualRoute ? (
+                            <span className="meta-tag accent" style={{ textTransform: 'none' }}>
+                              Ruta virtual{model.routeNodeCount !== undefined ? ` · ${model.routeNodeCount} ${model.routeNodeCount === 1 ? 'modelo' : 'modelos'}` : ''}
+                            </span>
+                          ) : model.hasCatalogInfo ? (
                             <span className="meta-tag accent" style={{ textTransform: 'none' }}>
                               Catálogo
                             </span>
@@ -1038,11 +1060,16 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
                               Deshabilitado
                             </span>
                           ) : null}
+                          {model.isVirtualRoute && model.available === false ? (
+                            <span className="status-badge offline" style={{ textTransform: 'none' }}>
+                              Sin disponibilidad
+                            </span>
+                          ) : null}
                         </div>
                       </div>
                     </div>
 
-                    {isAdmin ? (
+                    {isAdmin && !model.isVirtualRoute ? (
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
@@ -1114,7 +1141,7 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
 
                   <div className="compare-spec-list" style={{ gap: 7 }}>
                     <div className="compare-spec-row" style={{ paddingBottom: 6 }}>
-                      <span className="compare-spec-label">Contexto / Salida</span>
+                      <span className="compare-spec-label">{model.isVirtualRoute ? 'Contexto máx. / Salida' : 'Contexto / Salida'}</span>
                       <span className="mono" style={{ fontWeight: 700, fontSize: '0.82rem' }}>
                         {formatContextTokens(model.contextLength)} /{' '}
                         {formatContextTokens(model.maxOutput)}
@@ -1133,16 +1160,16 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
                       </span>
                     </div>
                     <div className="compare-spec-row" style={{ paddingBottom: 6 }}>
-                      <span className="compare-spec-label">Lanzamiento</span>
+                      <span className="compare-spec-label">{model.isVirtualRoute ? 'Creada' : 'Lanzamiento'}</span>
                       <span className="mono" style={{ fontSize: '0.8rem' }}>
-                        {formatReleaseDate(model)}
+                        {model.isVirtualRoute ? (model.firstSeenAt ? formatFirstSeenUtc(model.firstSeenAt) : '—') : formatReleaseDate(model)}
                       </span>
                     </div>
                   </div>
 
                   {/* First-seen UTC badge (HU-16) & capability tags */}
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    {model.firstSeenAt ? (
+                    {model.firstSeenAt && !model.isVirtualRoute ? (
                       <span
                         className="meta-tag"
                         style={{ fontSize: '0.72rem' }}
@@ -1174,7 +1201,7 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
                     className="btn btn-primary btn-sm"
                     onClick={() => void openModelDetail(model.fullId)}
                   >
-                    Ver ficha y benchmarks →
+                    {model.isVirtualRoute ? 'Ver ficha de ruta →' : 'Ver ficha y benchmarks →'}
                   </button>
                 </div>
               </article>

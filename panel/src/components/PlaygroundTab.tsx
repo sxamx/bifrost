@@ -1727,7 +1727,7 @@ export const PlaygroundTab: React.FC = () => {
                     ) : null}
                     {models.map((m) => (
                       <option key={m.fullId} value={m.fullId}>
-                        {m.name} ({m.fullId})
+                        {m.isVirtualRoute ? 'Ruta · ' : ''}{m.name} ({m.fullId})
                       </option>
                     ))}
                   </select>
@@ -1735,6 +1735,11 @@ export const PlaygroundTab: React.FC = () => {
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                {currentModelObj?.isVirtualRoute ? (
+                  <span className="meta-tag accent" title="Modelo virtual de enrutamiento condicional">
+                    Ruta{currentModelObj.routeNodeCount !== undefined ? ` · ${currentModelObj.routeNodeCount} ${currentModelObj.routeNodeCount === 1 ? 'modelo' : 'modelos'}` : ''}
+                  </span>
+                ) : null}
                 {isSelectedModelDisabled ? (
                   <span className="status-badge error">Modelo deshabilitado</span>
                 ) : currentModelObj ? (
@@ -1767,6 +1772,12 @@ export const PlaygroundTab: React.FC = () => {
                 </button>
               </div>
             </div>
+
+            {currentModelObj?.isVirtualRoute && currentModelObj.available === false ? (
+              <div className="alert alert-warning" role="status">
+                Ningún modelo de esta ruta tiene disponibilidad reportada actualmente.
+              </div>
+            ) : null}
 
             {isSelectedModelDisabled ? (
               <div className="alert alert-warning" role="alert" style={{ marginTop: 10 }}>

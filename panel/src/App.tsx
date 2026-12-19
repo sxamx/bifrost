@@ -16,8 +16,9 @@ import { PlaygroundTab } from './components/PlaygroundTab';
 import { ProvidersTab } from './components/ProvidersTab';
 import { SetupScreen } from './components/SetupScreen';
 import { UsersTab } from './components/UsersTab';
+import { RoutesTab } from './components/RoutesTab';
 import type {
-  ActiveTab,
+  ActiveTab as ExistingActiveTab,
   AuthUser,
   DashboardStats,
   ExitNodeItem,
@@ -25,6 +26,7 @@ import type {
   ProviderSummary,
 } from './types';
 
+type ActiveTab = ExistingActiveTab | 'routes';
 type BootStage = 'loading' | 'error' | 'setup' | 'invite' | 'login' | 'authenticated';
 type PaletteKey = 'obsidian' | 'stone' | 'nordic';
 type ThemeMode = 'dark' | 'light';
@@ -98,6 +100,15 @@ function renderTabIcon(tab: ActiveTab): React.ReactNode {
           <path d="M8 3H3v5" />
           <path d="M12 22v-8.3a4 4 0 0 0-1.172-2.872L3 3" />
           <path d="m15 9 6-6" />
+        </svg>
+      );
+    case 'routes':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+          <circle cx="5" cy="12" r="2.5" />
+          <circle cx="19" cy="5" r="2.5" />
+          <circle cx="19" cy="19" r="2.5" />
+          <path d="M7.5 12h4m0 0 5-7m-5 7 5 7" />
         </svg>
       );
     case 'playground':
@@ -182,6 +193,8 @@ export const App: React.FC = () => {
   const [keysLoading, setKeysLoading] = useState(false);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
+  const routeDraftDirty = useRef(false);
+  const handleRouteDirtyChange = useCallback((dirty: boolean) => { routeDraftDirty.current = dirty; }, []);
   const [autoFocusKeyInput, setAutoFocusKeyInput] = useState(false);
   const [providersSubView, setProvidersSubView] = useState<
     'installed' | 'marketplace' | 'local-json' | undefined
@@ -575,6 +588,7 @@ export const App: React.FC = () => {
   }, []);
 
   async function handleLogout() {
+    if (routeDraftDirty.current && !window.confirm('Hay cambios de ruta sin guardar. ¿Quieres cerrar sesión y descartarlos?')) return;
     sessionVersionRef.current += 1;
     setLoggingOut(true);
     setMobileMenuOpen(false);
@@ -613,6 +627,7 @@ export const App: React.FC = () => {
   }
 
   function selectSection(tab: ActiveTab) {
+    if (tab !== 'routes' && routeDraftDirty.current && !window.confirm('Hay cambios de ruta sin guardar. ¿Quieres descartarlos?')) return;
     setActiveTab(tab);
     setMobileMenuOpen(false);
     setCmdOpen(false);
@@ -645,6 +660,7 @@ export const App: React.FC = () => {
     () =>
       isAdmin
         ? [
+            { id: 'routes', label: 'Rutas' },
             { id: 'providers', label: 'Proveedores (BYOK)', pill: effectiveProvidersCount },
             { id: 'nodes', label: 'Nodos de salida', pill: nodes.length },
             { id: 'logs', label: 'Logs' },
@@ -694,6 +710,7 @@ export const App: React.FC = () => {
         hint: 'API Keys',
         keywords: 'crear nueva clave api key sk-bf',
         run: () => {
+          if (routeDraftDirty.current && !window.confirm('Hay cambios de ruta sin guardar. ¿Quieres descartarlos?')) return;
           setCmdOpen(false);
           setActiveTab('keys');
           setAutoFocusKeyInput(true);
@@ -1004,6 +1021,7 @@ export const App: React.FC = () => {
 
       {/* MAIN WORKSPACE */}
       <main className="main-container">
+        {activeTab === 'routes' && isAdmin ? <RoutesTab onDirtyChange={handleRouteDirtyChange} /> : null}
         {activeTab === 'overview' ? (
           <OverviewTab
             key={`overview-${workspaceVersion}`}
