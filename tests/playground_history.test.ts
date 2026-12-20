@@ -331,6 +331,17 @@ describe('HU-43: Encrypted Per-Account Playground Chat History', () => {
         });
         assert.equal(getRes.status, 404);
 
+        const notebookPath = `/api/playground/chats/${foreignChatId}/notebook`;
+        assert.equal((await app.request(notebookPath, { headers: { Cookie: actorCookie } })).status, 404);
+        assert.equal((await app.request(notebookPath, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Cookie: actorCookie },
+          body: JSON.stringify({
+            revision: 0,
+            notebook: { mode: 'always', contextTokens: 512, allowReadAll: true, entries: [] },
+          }),
+        })).status, 404);
+
         const patchRes = await app.request(`/api/playground/chats/${foreignChatId}`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json', Cookie: actorCookie },

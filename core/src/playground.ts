@@ -1,3 +1,5 @@
+import { loadNotebook } from './playground-notebook.js';
+import { createNotebookTurn } from './playground-notebook-tools.js';
 import {
   attachContextSummary,
   formatContextSummaryPrefix,
@@ -559,7 +561,9 @@ export async function handlePlaygroundChat(
     messages.unshift({ role: 'system', content: DEFAULT_PLAYGROUND_SYSTEM_PROMPT });
   }
 
-  const dispatch = async (payload: Record<string, unknown>, signal?: AbortSignal) => routeFlow
+  const dispatch = async (
+    payload: Record<string, unknown>, signal?: AbortSignal, privateBufferedContext = false,
+  ) => routeFlow
       ? await executeRoutedChatCompletions({
           db,
           masterKey,
@@ -572,6 +576,7 @@ export async function handlePlaygroundChat(
           userRole: user.role,
           requestedModel: effectiveModelFullId,
           requestBody: payload,
+          privateBufferedContext,
           signal,
           isGuestModelAllowed: (uId, mId) => isGuestModelAllowed(uId, mId),
           isProviderOrAllKeysDraining,
@@ -589,6 +594,7 @@ export async function handlePlaygroundChat(
           modelId: modelRow!.model_id,
           providerRow: providerRow!,
           requestBody: payload,
+          privateBufferedContext,
           signal,
         });
 
@@ -727,6 +733,37 @@ export async function handlePlaygroundChat(
     }
   }
 
+  let notebookTurn: ReturnType<typeof createNotebookTurn> | null = null;
+  let notebookToolsEnabled = false;
+  if (boundChatId) {
+    try {
+      const state = loadNotebook(db, masterKey, user.id, boundChatId);
+      if (state.notebook.mode !== 'off') {
+        const modelIds = routeFlow ? routeFlow.graph.nodes.map((node) => node.modelFullId) : [effectiveModelFullId];
+        const capability = db.prepare('SELECT capabilities_json FROM models WHERE full_id = ?');
+        notebookToolsEnabled = modelIds.every((id) => {
+          const json = capability.get(id)?.capabilities_json;
+          return typeof json === 'string' && asRecord(JSON.parse(json)).tools === true;
+        });
+        if (state.notebook.mode === 'on_demand' && !notebookToolsEnabled) {
+          return jsonResponse({
+            error: 'On-demand notebook requires tool support from the selected model or route.',
+            code: 'notebook_tools_unsupported',
+          }, 400);
+        }
+        if (rawBody.tools !== undefined || rawBody.tool_choice !== undefined) {
+          return jsonResponse({
+            error: 'Custom tools and notebook tools cannot be combined.',
+            code: 'notebook_custom_tools_conflict',
+          }, 400);
+        }
+        notebookTurn = createNotebookTurn(db, masterKey, user.id, boundChatId, state);
+      }
+    } catch {
+      return jsonResponse({ error: 'Notebook unavailable.', code: 'notebook_unavailable' }, 409);
+    }
+  }
+
   const effectiveCustomSystemPrompt =
     rawSystemPrompt ||
     (hasExplicitSystemMsg && typeof messages[0]?.content === 'string'
@@ -822,8 +859,10 @@ export async function handlePlaygroundChat(
 
   const upstreamPayload: Record<string, unknown> = {
     model: effectiveModelFullId,
-    messages: sentMessages,
-    stream: wantsStream,
+    messages: notebookTurn
+      ? [{ role: 'system', content: notebookTurn.instructions }, ...sentMessages]
+      : sentMessages,
+    stream: notebookTurn ? false : wantsStream,
   };
   if (temperature !== undefined) {
     upstreamPayload.temperature = temperature;
@@ -856,10 +895,66 @@ export async function handlePlaygroundChat(
   const startedAtMs = nowFn();
   let routerRes: Response;
   try {
-    routerRes = await dispatch(upstreamPayload, boundChatId ? undefined : opts.signal);
+    if (notebookTurn && notebookToolsEnabled) {
+      const notebookMessages = upstreamPayload.messages as Array<Record<string, unknown>>;
+      const signal = opts.signal;
+      let result: Response | null = null;
+      for (let round = 0; round < 3; round++) {
+        const tools = round < 2 ? notebookTurn.tools : undefined;
+        const current = await dispatch({
+          ...upstreamPayload,
+          messages: notebookMessages,
+          ...(tools ? { tools, tool_choice: 'auto' } : {}),
+        }, signal, true);
+        if (!current.ok) {
+          result = current;
+          break;
+        }
+        const data = asRecord(await current.json());
+        const first = Array.isArray(data.choices) ? asRecord(data.choices[0]) : {};
+        const message = asRecord(first.message);
+        const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+        if (calls.length === 0) {
+          result = new Response(JSON.stringify(data), { status: current.status, headers: current.headers });
+          break;
+        }
+        if (!tools || calls.length > 3 || signal?.aborted) break;
+        const toolCalls = calls.map((raw) => {
+          const call = asRecord(raw);
+          const details = asRecord(call.function);
+          return typeof call.id === 'string' && call.id.length > 0 && call.id.length <= 256 &&
+            typeof details.name === 'string' && typeof details.arguments === 'string' &&
+            details.arguments.length <= 4096
+            ? { id: call.id, type: 'function', function: { name: details.name, arguments: details.arguments } }
+            : null;
+        });
+        if (toolCalls.some((call) => call === null)) break;
+        const validCalls = toolCalls.filter((call) => call !== null);
+        if (new Set(validCalls.map((call) => call.id)).size !== validCalls.length) break;
+        notebookMessages.push({ role: 'assistant', content: null, tool_calls: validCalls });
+        for (const call of validCalls) {
+          notebookMessages.push({
+            role: 'tool',
+            tool_call_id: call.id,
+            content: notebookTurn.execute(call.function.name, call.function.arguments),
+          });
+        }
+      }
+      routerRes = result ?? jsonResponse(
+        { error: 'Notebook tool call limit or response format was invalid.', code: 'notebook_tool_limit' },
+        502,
+      );
+    } else {
+      routerRes = await dispatch(
+        upstreamPayload,
+        notebookTurn ? opts.signal : boundChatId ? undefined : opts.signal,
+        Boolean(notebookTurn),
+      );
+    }
   } catch (err) {
     const errMsg = redactSecretsInText(
-      err instanceof Error ? err.message : 'Playground upstream request failed.',
+      notebookTurn ? 'Notebook provider request failed.' :
+        err instanceof Error ? err.message : 'Playground upstream request failed.',
     );
     writeSystemLog(
       db,
@@ -922,7 +1017,7 @@ export async function handlePlaygroundChat(
   // Streaming SSE response: pipe upstream SSE frames directly and inject telemetry summary before [DONE].
   // When boundChatId is set (HU-43b), reading from upstream is decoupled from the client socket so
   // browser disconnects/tab switches never abort upstream reading or server-side persistence.
-  if (wantsStream && routerRes.body) {
+  if (wantsStream && !notebookTurn && routerRes.body) {
     const reader = routerRes.body.getReader();
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
