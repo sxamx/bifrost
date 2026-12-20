@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import type { NotebookToolActivity } from './playground-history.js';
 import { loadNotebook, notebookEntry, saveNotebook, type NotebookEntry } from './playground-notebook.js';
 
 type NotebookState = ReturnType<typeof loadNotebook>;
@@ -33,7 +34,7 @@ const functions = [
       additionalProperties: false,
     },
   },
-];
+] as const;
 
 function pageWithinBudget(entries: NotebookEntry[], start: number, bytes: number) {
   const page: NotebookEntry[] = [];
@@ -70,31 +71,46 @@ export function createNotebookTurn(
     ? NOTEBOOK_INSTRUCTIONS + '\nNotebook reference: ' + JSON.stringify(attached)
     : NOTEBOOK_INSTRUCTIONS;
 
-  function execute(name: string, rawArguments: string): string {
+  const activity: NotebookToolActivity[] = [];
+  const readEntries = new Set<number>();
+
+  function run(name: string, rawArguments: string) {
     if (++calls > 6 || rawArguments.length > 4096 || !tools.some((tool) => tool.function.name === name)) {
-      return JSON.stringify({ error: 'Notebook tool unavailable.' });
+      return { error: 'Notebook tool unavailable.' };
     }
     try {
       const latest = loadNotebook(db, masterKey, userId, chatId);
       if (latest.revision !== state.revision || latest.notebook.mode === 'off') {
-        return JSON.stringify({ error: 'Notebook changed during this turn.' });
+        return { error: 'Notebook changed during this turn.' };
       }
       const args = JSON.parse(rawArguments) as Record<string, unknown> | null;
       if (!args || typeof args !== 'object' || Array.isArray(args)) {
-        return JSON.stringify({ error: 'Invalid notebook arguments.' });
+        return { error: 'Invalid notebook arguments.' };
       }
       if (name === 'buscar_notas') {
         const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
-        if (!query || query.length > 160) return JSON.stringify({ error: 'Invalid search query.' });
-        return JSON.stringify(readPage(state.notebook.entries.filter((entry) =>
+        if (!query || query.length > 160) return { error: 'Invalid search query.' };
+        const page = readPage(state.notebook.entries.filter((entry) =>
           entry.key.toLowerCase().includes(query) || entry.value.toLowerCase().includes(query),
-        )));
+        ));
+        return page.limited && page.entries.length === 0
+          ? { error: 'Notebook read budget exhausted.' }
+          : page;
       }
       if (name === 'leer_bloc') {
         const start = args.cursor ?? 0;
         if (typeof start !== 'number' || !Number.isSafeInteger(start) || start < 0 ||
-            start > state.notebook.entries.length) return JSON.stringify({ error: 'Invalid notebook cursor.' });
-        return JSON.stringify(readPage(state.notebook.entries, start));
+            start > state.notebook.entries.length) return { error: 'Invalid notebook cursor.' };
+        const page = readPage(state.notebook.entries, start);
+        if (page.limited && page.entries.length === 0) {
+          return { error: 'Notebook read budget exhausted.' };
+        }
+        const previouslyRead = readEntries.size;
+        for (let index = start; index < start + page.entries.length; index++) readEntries.add(index);
+        const total = state.notebook.entries.length;
+        const complete = total > 0 && readEntries.size === total &&
+          (previouslyRead < total || (start === 0 && page.entries.length === total));
+        return complete ? { ...page, complete: true as const } : page;
       }
       const entry = notebookEntry(args);
       const entries = state.notebook.entries.filter((item) => item.key !== entry.key);
@@ -102,11 +118,23 @@ export function createNotebookTurn(
         ...state.notebook,
         entries: [...entries, entry],
       });
-      return JSON.stringify({ ok: true });
+      readEntries.clear();
+      return { ok: true };
     } catch {
-      return JSON.stringify({ error: 'Notebook operation failed.' });
+      return { error: 'Notebook operation failed.' };
     }
   }
 
-  return { instructions, tools, execute };
+  function execute(name: string, rawArguments: string): string {
+    const tool = tools.find(({ function: definition }) => definition.name === name);
+    const result = run(name, rawArguments);
+    if (tool && activity.length < 6) {
+      activity.push('complete' in result && result.complete === true
+        ? { tool: tool.function.name, status: 'success', complete: true }
+        : { tool: tool.function.name, status: 'error' in result ? 'error' : 'success' });
+    }
+    return JSON.stringify(result);
+  }
+
+  return { instructions, tools, execute, activity };
 }

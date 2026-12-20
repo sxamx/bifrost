@@ -49,7 +49,14 @@ export interface PlaygroundChatSettings {
   systemPrompt?: string | null;
 }
 
+export interface NotebookToolActivity {
+  tool: 'buscar_notas' | 'leer_bloc' | 'guardar_nota';
+  status: 'success' | 'error';
+  complete?: true;
+}
+
 export interface PlaygroundMessageMetrics {
+  notebookToolActivity?: NotebookToolActivity[];
   ttftMs?: number | null;
   tokensPerSec?: number | null;
   promptTokens?: number | null;
@@ -609,6 +616,23 @@ function parseMetricsJson(rawJson: string | null): PlaygroundMessageMetrics | nu
         hasAny = true;
       }
     }
+    if (Array.isArray(obj.notebookToolActivity)) {
+      const activity: NotebookToolActivity[] = [];
+      for (const event of (obj.notebookToolActivity as unknown[]).slice(0, 6)) {
+        if (!event || typeof event !== 'object') continue;
+        const { tool, status, complete } = event as Record<string, unknown>;
+        if ((tool === 'buscar_notas' || tool === 'leer_bloc' || tool === 'guardar_nota') &&
+            (status === 'success' || status === 'error')) {
+          activity.push(tool === 'leer_bloc' && status === 'success' && complete === true
+            ? { tool, status, complete: true }
+            : { tool, status });
+        }
+      }
+      if (activity.length) {
+        out.notebookToolActivity = activity;
+        hasAny = true;
+      }
+    }
     return hasAny ? out : null;
   } catch {
     return null;
@@ -903,6 +927,7 @@ export function appendPlaygroundMessages(
   chatId: string,
   rawBody: Record<string, unknown>,
   nowSec: number = Math.floor(Date.now() / 1000),
+  notebookToolActivity?: NotebookToolActivity[],
 ): AppendPlaygroundMessagesResult {
   const existing = db
     .prepare(
@@ -945,6 +970,10 @@ export function appendPlaygroundMessages(
   }
 
   const validated = rawList.map((item) => validateSingleMessageInput(item));
+  const assistant = validated.length === 1 && validated[0]?.role === 'assistant' ? validated[0] : null;
+  if (assistant && notebookToolActivity?.length) {
+    assistant.metrics = { ...assistant.metrics, notebookToolActivity };
+  }
   const userKey = deriveUserPlaygroundKey(masterKey, userId);
 
   let nextTitle = decryptSecret(existing.encrypted_title, userKey);
