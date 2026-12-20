@@ -9,6 +9,8 @@ const NOTEBOOK_INSTRUCTIONS = [
   'Save only stable information the user explicitly provided or an agreed state change.',
   'Do not store credentials or invent values. Reuse the exact key when updating a fact.',
   'Use notebook search when a fact is uncertain. Say when the notebook does not establish the answer.',
+  'Notes persist when this same chat is reopened. They are scoped to this chat.',
+  'Edit or delete a note only when the user requests that change. Use its exact key and report the actual tool result.',
 ].join(' ');
 
 const functions = [
@@ -25,6 +27,21 @@ const functions = [
       type: 'object',
       properties: { key: { type: 'string' }, value: { type: 'string' } },
       required: ['key', 'value'], additionalProperties: false,
+    },
+  },
+  {
+    name: 'editar_nota', description: 'Replace the value of one existing note by exact key.',
+    parameters: {
+      type: 'object',
+      properties: { key: { type: 'string' }, value: { type: 'string' } },
+      required: ['key', 'value'], additionalProperties: false,
+    },
+  },
+  {
+    name: 'borrar_nota', description: 'Delete one existing note by exact key.',
+    parameters: {
+      type: 'object', properties: { key: { type: 'string' } },
+      required: ['key'], additionalProperties: false,
     },
   },
   {
@@ -112,11 +129,20 @@ export function createNotebookTurn(
           (previouslyRead < total || (start === 0 && page.entries.length === total));
         return complete ? { ...page, complete: true as const } : page;
       }
-      const entry = notebookEntry(args);
-      const entries = state.notebook.entries.filter((item) => item.key !== entry.key);
+      const key = typeof args.key === 'string' ? args.key.trim() : '';
+      const index = state.notebook.entries.findIndex((item) => item.key === key);
+      if (name !== 'guardar_nota' && index < 0) return { error: 'Notebook note not found.' };
+      const entries = [...state.notebook.entries];
+      if (name === 'borrar_nota') {
+        entries.splice(index, 1);
+      } else {
+        const entry = notebookEntry(args);
+        if (index < 0) entries.push(entry);
+        else entries[index] = entry;
+      }
       state = saveNotebook(db, masterKey, userId, chatId, state.revision, {
         ...state.notebook,
-        entries: [...entries, entry],
+        entries,
       });
       readEntries.clear();
       return { ok: true };

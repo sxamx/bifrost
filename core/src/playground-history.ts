@@ -50,7 +50,7 @@ export interface PlaygroundChatSettings {
 }
 
 export interface NotebookToolActivity {
-  tool: 'buscar_notas' | 'leer_bloc' | 'guardar_nota';
+  tool: 'buscar_notas' | 'leer_bloc' | 'guardar_nota' | 'editar_nota' | 'borrar_nota';
   status: 'success' | 'error';
   complete?: true;
 }
@@ -621,7 +621,8 @@ function parseMetricsJson(rawJson: string | null): PlaygroundMessageMetrics | nu
       for (const event of (obj.notebookToolActivity as unknown[]).slice(0, 6)) {
         if (!event || typeof event !== 'object') continue;
         const { tool, status, complete } = event as Record<string, unknown>;
-        if ((tool === 'buscar_notas' || tool === 'leer_bloc' || tool === 'guardar_nota') &&
+        if ((tool === 'buscar_notas' || tool === 'leer_bloc' || tool === 'guardar_nota' ||
+             tool === 'editar_nota' || tool === 'borrar_nota') &&
             (status === 'success' || status === 'error')) {
           activity.push(tool === 'leer_bloc' && status === 'success' && complete === true
             ? { tool, status, complete: true }

@@ -158,7 +158,13 @@ it('keeps notebook entries encrypted and retrieves them only during a model tool
               id: 'read-' + index, type: 'function',
               function: { name: 'leer_bloc', arguments: JSON.stringify({ cursor }) },
             })) }
-          : { role: 'assistant', content: 'Found the requested note.' };
+          : requests.length === 4
+            ? { role: 'assistant', content: null, tool_calls: [
+                { name: 'editar_nota', arguments: '{"key":"project","value":"edited fixture"}' },
+                { name: 'borrar_nota', arguments: '{"key":"missing"}' },
+                { name: 'borrar_nota', arguments: '{"key":"balance"}' },
+              ].map((call, index) => ({ id: 'mutate-' + index, type: 'function', function: call })) }
+            : { role: 'assistant', content: 'Found the requested note.' };
       return Response.json({
         choices: [{ message, finish_reason: 'tool_calls' in message ? 'tool_calls' : 'stop' }],
         usage: { prompt_tokens: 20, completion_tokens: 5 },
@@ -254,15 +260,20 @@ it('keeps notebook entries encrypted and retrieves them only during a model tool
       { tool: 'leer_bloc', status: 'success' },
       { tool: 'leer_bloc', status: 'error' },
       { tool: 'leer_bloc', status: 'success', complete: true },
+      { tool: 'editar_nota', status: 'success' },
+      { tool: 'borrar_nota', status: 'error' },
+      { tool: 'borrar_nota', status: 'success' },
     ];
     assert.deepEqual((await readAll.json() as typeof answer).notebookToolActivity, expectedReadActivity);
     const reopened = await fix.app.request('/api/playground/chats/' + chat.id, { headers });
     const reopenedHistory = await reopened.json() as { messages: typeof messages };
     assert.deepEqual(reopenedHistory.messages.findLast(({ role }) => role === 'assistant')
       ?.metrics?.notebookToolActivity, expectedReadActivity);
+    const modified = await (await fix.app.request(path, { headers })).json() as typeof stored;
+    assert.deepEqual(modified.notebook.entries, [{ key: 'project', value: 'edited fixture' }]);
     assert.equal((await fix.app.request(path, {
       method: 'PUT', headers,
-      body: JSON.stringify({ revision: stored.revision + 1, notebook: { ...stored.notebook, mode: 'always' } }),
+      body: JSON.stringify({ revision: modified.revision, notebook: { ...modified.notebook, mode: 'always' } }),
     })).status, 200);
     const alwaysResponse = await fix.app.request('/api/playground/chat', {
       method: 'POST', headers, body: JSON.stringify({
@@ -273,8 +284,9 @@ it('keeps notebook entries encrypted and retrieves them only during a model tool
     assert.equal(alwaysResponse.status, 200, await alwaysResponse.clone().text());
     const alwaysAnswer = await alwaysResponse.json() as Record<string, unknown>;
     assert.ok(!('notebookToolActivity' in alwaysAnswer));
-    assert.equal(requests.length, 5);
-    assert.ok(requests[4]!.includes(value));
+    assert.equal(requests.length, 6);
+    assert.ok(requests[5]!.includes('edited fixture'));
+    assert.ok(!requests[5]!.includes(value));
   } finally {
     fix.db.close();
   }
