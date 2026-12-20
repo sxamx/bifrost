@@ -808,6 +808,7 @@ export async function handlePlaygroundChat(
           metrics,
         },
         Math.floor(nowFn() / 1000),
+        notebookTurn?.activity,
       );
     } catch {
       // Chat may have been deleted concurrently while generating
@@ -1511,6 +1512,7 @@ export async function handlePlaygroundChat(
     return jsonResponse(
       {
         ...rawJson,
+        notebookToolActivity: notebookTurn?.activity.length ? notebookTurn.activity : undefined,
         model: typeof rawJson.model === 'string' ? rawJson.model : model,
         choices,
         content,

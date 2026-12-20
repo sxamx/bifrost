@@ -4,6 +4,13 @@ Registro vivo de tareas pendientes de interfaz (`panel/`) y decisiones de produc
 
 ### #142 · Memoria del Playground (prioridad alta)
 
+#### #155 · Actividad de herramientas del bloc
+
+- La respuesta JSON de `POST /api/playground/chat` incluye `notebookToolActivity` cuando se invocó una herramienta habilitada. Al recargar desde `GET /api/playground/chats/:id`, la lista está en `messages[].metrics.notebookToolActivity` del mensaje del asistente. Si falla la generación después de una operación, se conserva en las métricas del mensaje de error del historial.
+- Cada evento tiene `{ tool: 'buscar_notas' | 'leer_bloc' | 'guardar_nota', status: 'success' | 'error', complete?: true }`. Hay hasta seis eventos ordenados por ejecución. El panel puede agrupar por herramienta y contar éxitos y errores por separado, por ejemplo «2 consultas correctas, 1 con error». Una búsqueda sin coincidencias sigue siendo una consulta exitosa.
+- Solo `leer_bloc` exitoso puede incluir `complete: true`. Se emite cuando las páginas consultadas durante el turno cubren todas las entradas de una misma revisión. Una lectura parcial puede ser exitosa, y un intento sin datos por falta de presupuesto cuenta como error. Los fallos previos siguen en la lista aunque una lectura posterior complete el bloc.
+- El campo es opcional. La inclusión automática del bloc en modo siempre abierto no es una llamada a herramienta. La lista solo contiene nombres permitidos y estados, sin argumentos, texto ni resultados. Se entrega al finalizar el turno y no hay eventos en vivo en este contrato.
+
 - `GET /api/playground/chats/:id/notebook` devuelve `{ notebook, revision, maxBytes }` al dueño del chat. `PUT` recibe `{ notebook, revision }` y devuelve el mismo contrato actualizado. `404` indica chat inaccesible, `409` una edición concurrente y `413` un bloc demasiado grande.
 - `notebook` incluye `mode: 'off' | 'on_demand' | 'always'`, `allowReadAll`, `contextTokens` (64–2048, 512 por defecto) y `entries: { key, value }[]`. El límite predeterminado de almacenamiento es 8192 bytes y se puede cambiar con `BIFROST_PLAYGROUND_NOTEBOOK_BYTES` (1024–65536). Una lista vacía borra las notas.
 - En modo bajo demanda, el modelo puede buscar y guardar notas si admite herramientas. La lectura paginada completa requiere activar `allowReadAll`. El modo siempre abierto adjunta una selección acotada. Al activarlo, explica que el proveedor seleccionado y los fallbacks pueden recibir los datos utilizados. La respuesta de un turno con memoria llega en JSON al terminar las consultas del modelo y el cliente existente ya admite ese formato.
