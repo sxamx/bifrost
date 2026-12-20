@@ -123,6 +123,21 @@ En Docker Compose pueden definirse en un archivo `.env` junto a `docker-compose.
 | `BIFROST_COOKIE_SECURE` | `false` | Fuerza el atributo `Secure` en la cookie de sesión incluso sin cabeceras `X-Forwarded-Proto` (útil cuando el acceso es exclusivamente HTTPS). |
 | `PANEL_DIST_DIR` | `/app/panel/dist` / `/opt/bifrost/panel/dist` | Ruta a los archivos estáticos compilados del panel web. |
 
+### HTTPS con Caddy en Docker Compose
+
+Si quieres que Caddy gestione HTTPS, usa el override [docker-compose.caddy.yml](docker-compose.caddy.yml) con una versión de Compose compatible con `!reset`. Apunta el DNS de tu dominio público a la máquina y permite entrada TCP a los puertos 80 y 443. UDP 443 permite HTTP/3. Mantén el puerto 8080 cerrado al exterior.
+
+Define `BIFROST_CADDY_DOMAIN` con el nombre del dominio, sin protocolo ni ruta. El Compose base también requiere `BIFROST_WATCHTOWER_TOKEN` al interpolar la configuración. Conserva el valor existente si ya usas Watchtower; si no, puedes definir un valor aleatorio local. El perfil `auto-update` se activa por separado.
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.caddy.yml config --quiet
+docker compose -f docker-compose.yml -f docker-compose.caddy.yml up -d
+```
+
+Usa el mismo directorio o nombre de proyecto Compose que tu instalación anterior para reutilizar `bifrost_data`. El override elimina la publicación del puerto de Bifrost, habilita las cookies seguras y hace que Caddy alcance el Core por la red interna. Los volúmenes `caddy_data` y `caddy_config` conservan el estado de TLS. Si ya hay un proxy en los puertos 80 y 443, coordina el cambio para evitar que ambos intenten ocuparlos.
+
+Comprueba `https://<tu-dominio>/api/health`, inicia sesión por HTTPS y verifica la instalación de la PWA y el streaming en el Playground. Para el diagnóstico de certificados, usa `docker compose -f docker-compose.yml -f docker-compose.caddy.yml logs caddy`.
+
 ### Despliegue tras un proxy inverso HTTPS (Nginx, Nginx Proxy Manager, Cloudflare Tunnel, Caddy, Tailscale Serve)
 
 Si expones Bifrost en un dominio HTTPS (incluidos dominios dinámicos como DuckDNS) mediante un proxy que termina TLS y reenvía HTTP al puerto `8080`, activa `BIFROST_TRUST_PROXY=true`:
