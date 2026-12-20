@@ -6,6 +6,8 @@ Registro vivo de tareas pendientes de interfaz (`panel/`) y decisiones de produc
 
 #### #155 · Actividad de herramientas del bloc
 
+- **#163.** Los eventos también pueden incluir `editar_nota` o `borrar_nota`, con los mismos estados `success` y `error`. Ambas herramientas operan sobre una nota existente por clave exacta. Añadir estos nombres al normalizador y a los grupos de actividad del panel para mostrarlos en la respuesta y al reabrir el chat.
+
 - La respuesta JSON de `POST /api/playground/chat` incluye `notebookToolActivity` cuando se invocó una herramienta habilitada. Al recargar desde `GET /api/playground/chats/:id`, la lista está en `messages[].metrics.notebookToolActivity` del mensaje del asistente. Si falla la generación después de una operación, se conserva en las métricas del mensaje de error del historial.
 - Cada evento tiene `{ tool: 'buscar_notas' | 'leer_bloc' | 'guardar_nota', status: 'success' | 'error', complete?: true }`. Hay hasta seis eventos ordenados por ejecución. El panel puede agrupar por herramienta y contar éxitos y errores por separado, por ejemplo «2 consultas correctas, 1 con error». Una búsqueda sin coincidencias sigue siendo una consulta exitosa.
 - Solo `leer_bloc` exitoso puede incluir `complete: true`. Se emite cuando las páginas consultadas durante el turno cubren todas las entradas de una misma revisión. Una lectura parcial puede ser exitosa, y un intento sin datos por falta de presupuesto cuenta como error. Los fallos previos siguen en la lista aunque una lectura posterior complete el bloc.
