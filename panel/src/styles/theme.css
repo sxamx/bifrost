@@ -5503,3 +5503,4 @@ select.input {
 }
 .pg-memory-activity-error{color:var(--err);border-color:var(--line-strong)}
 .pg-memory-body{border:0;margin:0;min-width:0}
+.pg-memory-options input[aria-label="Presupuesto de contexto"]{width:88px;margin-left:8px}.pg-memory-dialog:focus{outline:none}
