@@ -1,3 +1,6 @@
+import { NotebookActivity } from './NotebookActivity';
+import { ContextPreviewRing } from './ContextPreviewRing';
+import { NotebookPreview } from './NotebookPreview';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError, DEFAULT_PLAYGROUND_SYSTEM_PROMPT } from '../api';
 import type {
@@ -189,6 +192,7 @@ function mapStoredMessageToTurn(msg: PlaygroundChatMessage): DisplayChatTurn {
     attachments:
       Array.isArray(msg.attachments) && msg.attachments.length > 0 ? msg.attachments : undefined,
     model: msg.modelFullId ?? undefined,
+    notebookToolActivity: m?.notebookToolActivity,
     ttftMs: m?.ttftMs ?? null,
     tokensPerSec: m?.tokensPerSec ?? null,
     usage: hasUsage
@@ -296,6 +300,8 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   const [systemPrompt, setSystemPrompt] = useState('');
   const [useDefaultSystemPrompt, setUseDefaultSystemPrompt] = useState(true);
   const [paramsOpen, setParamsOpen] = useState(false);
+  const [paramsSection, setParamsSection] = useState<'general' | 'context'>('general');
+  const [memoryOpen, setMemoryOpen] = useState(false);
 
   // Chat Multi-Turn & Multimodal Attachment State (PG-MEDIA-01)
   const [turns, setTurns] = useState<DisplayChatTurn[]>([]);
@@ -739,8 +745,6 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   const estimatedContextTokens = estimatedHistoryTokens + estimatedSystemTokens + estimatedDraftTokens + estimatedSummaryTokens;
   const inputBudget = !currentModelObj?.isVirtualRoute && currentModelObj?.contextLength
     ? currentModelObj.contextLength - parseClampedMaxTokens(maxTokensInput) : null;
-  const contextPct = inputBudget !== null && inputBudget > 0
-    ? Math.round((estimatedContextTokens / inputBudget) * 100) : null;
   const supportsReasoning = Boolean(currentModelObj?.capabilities?.reasoning);
   const supportsImageInput = modelDeclaresImageInput(currentModelObj);
   const fallbackVisionModel =
@@ -1350,6 +1354,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
           content: response.content || '(Respuesta vacía)',
           reasoningContent: response.reasoningContent,
           model: response.model ?? selectedModel,
+          notebookToolActivity: response.notebookToolActivity,
           ttftMs: response.ttftMs,
           tokensPerSec: response.tokensPerSec,
           usage: response.usage,
@@ -1843,7 +1848,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
           {/* Top Compact Model & Parameters Strip */}
           <div className="pg-toolbar">
             <div className="pg-toolbar-row">
-              <div style={{ flex: '1 1 220px', minWidth: 0 }}>
+              <div className="pg-model-control" style={{ flex: '1 1 220px', minWidth: 0 }}>
                 {modelsLoading ? (
                   <span className="field-hint">Cargando modelos…</span>
                 ) : models.length === 0 ? (
@@ -1876,8 +1881,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
                 )}
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                {currentModelObj?.isVirtualRoute ? (
+              <div className="pg-toolbar-controls" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>{currentModelObj?.isVirtualRoute ? (
                   <span className="meta-tag accent" title="Modelo virtual de enrutamiento condicional">
                     Ruta{currentModelObj.routeNodeCount !== undefined ? ` · ${currentModelObj.routeNodeCount} ${currentModelObj.routeNodeCount === 1 ? 'modelo' : 'modelos'}` : ''}
                   </span>
@@ -1901,16 +1905,16 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
                     </span>
                   )
                 ) : null}
+                <ContextPreviewRing limit={inputBudget} system={estimatedSystemTokens} history={estimatedContextTokens-estimatedSystemTokens-estimatedDraftTokens-estimatedSummaryTokens} user={includedTurns.slice(includedSummary?.coveredMessages ?? 0).filter(turn=>turn.role==='user').reduce((sum,turn)=>sum+Math.ceil((turn.content.length+12)/4)+(turn.attachments?.length??0)*64,0)} draft={estimatedDraftTokens} summary={estimatedSummaryTokens} />
                 <span className="meta-tag mono" title="Temperatura y tope de salida activos">
                   T={temperature.toFixed(1)} · {parseClampedMaxTokens(maxTokensInput)} tok
                 </span>
                 <button
                   type="button"
-                  className="btn btn-secondary btn-sm"
-                  aria-expanded={paramsOpen}
+                  className="btn btn-secondary btn-sm pg-params-stable" aria-expanded={paramsOpen}
                   onClick={() => setParamsOpen((prev) => !prev)}
                 >
-                  {paramsOpen ? 'Ocultar parámetros' : 'Parámetros'}
+                  <span>Parámetros</span><svg className="pg-params-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{transform:paramsOpen ? 'rotate(180deg)' : 'none'}}><path d="m4 6 4 4 4-4"/></svg>
                 </button>
               </div>
             </div>
@@ -1942,6 +1946,10 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
 
             {paramsOpen ? (
               <div className="pg-params-drawer">
+<nav className="pg-parameter-tabs" aria-label="Parámetros del chat">
+                  {([['general','General'],['context','Contexto']] as const).map(([id,label]) => <button type="button" key={id} className={paramsSection===id?'selected':''} aria-pressed={paramsSection===id} onClick={()=>setParamsSection(id)}>{label}</button>)}
+                <button type="button" disabled={!activeChatId} onClick={()=>setMemoryOpen(true)}>Memoria <span aria-hidden="true">↗</span></button></nav>
+{paramsSection==='general' && <>
                 <div className="pg-params-grid">
                   <div className="field" style={!supportsReasoning ? { opacity: 0.56 } : undefined}>
                     <label htmlFor="pg-reasoning-select" className="field-label">
@@ -2059,6 +2067,57 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
                     </div>
                   ) : null}
                 </div>
+</>}
+{paramsSection==='context' && <div className="pg-parameter-inner">
+          <div className="pg-context-controls">
+
+            <div className="pg-context-fields">
+              <label><span>Al enviar <InfoTip text="Elige si se mantienen todos los mensajes, se omiten los más antiguos o se resumen automáticamente."/></span>
+                <select className="input" aria-label="Gestión de contexto al enviar" value={contextMode}
+                  disabled={sending || contextBusy}
+                  onChange={(event) => changeContextPolicy(event.target.value as typeof contextMode, contextThreshold, contextTarget)}>
+                  <option value="off">Desactivado</option>
+                  <option value="trim">Recorte automático</option>
+                  <option value="compact">Compactación automática</option>
+                </select>
+              </label>
+              {contextMode!=='off' && <label><span>Umbral % <InfoTip text="Porcentaje del presupuesto de entrada que activa el recorte o la compactación automática."/></span>
+                <input className="input" type="number" min={2} max={100} value={contextThreshold}
+                  disabled={sending || contextBusy}
+                  onChange={(event) => {
+                    const value = Math.max(2, Math.min(100, Math.trunc(Number(event.target.value) || 2)));
+                    changeContextPolicy(contextMode, value, Math.min(contextTarget, value - 1));
+                  }} />
+              </label>}
+              {contextMode!=='off' && <label><span>Objetivo % <InfoTip text="Porcentaje de contexto al que se intenta reducir la conversación después de superar el umbral."/></span>
+                <input className="input" type="number" min={1} max={contextThreshold - 1} value={contextTarget}
+                  disabled={sending || contextBusy}
+                  onChange={(event) => changeContextPolicy(contextMode, contextThreshold, Math.max(1,
+                    Math.min(contextThreshold - 1, Math.trunc(Number(event.target.value) || 1))))} />
+              </label>}
+              <label><span>Turnos manuales <InfoTip text="Cantidad de turnos previos que se seleccionan para recortar o resumir manualmente. No cambia el umbral automático."/></span>
+                <input className="input" type="number" min={1} max={100} value={contextTurnCount}
+                  disabled={sending || contextBusy}
+                  onChange={(event) => setContextTurnCount(Math.max(1,
+                    Math.min(100, Math.trunc(Number(event.target.value) || 1))))} />
+              </label>
+              <button type="button" className="btn btn-secondary btn-sm"
+                disabled={contextBusy || sending || activeChatInProgress || !selectedModel || !turns.length}
+                onClick={() => void manualContext('preview')}>Recortar próximo envío</button>
+              <button type="button" className="btn btn-secondary btn-sm"
+                disabled={contextBusy || sending || activeChatInProgress || !selectedModel || !activeChatId || !turns.length}
+                onClick={() => void manualContext('compact-only')}>Compactar ahora</button>
+              {pendingTrim !== null && <button type="button" className="btn btn-ghost btn-sm"
+                onClick={() => { setPendingTrim(null); setContextNotice(''); }}>Quitar recorte</button>}
+            </div>
+            <p className="field-hint">Los ajustes automáticos se aplican al enviar. También puedes recortar o compactar manualmente los turnos seleccionados. Compactar envía su texto al modelo para resumirlo.</p>
+
+            {contextSummary && <details><summary>Ver resumen cifrado del chat</summary>
+              <p className="pg-context-summary-text">{contextSummary.text}</p>
+            </details>}
+          </div>
+                </div>}
+                {memoryOpen && activeChatId && <NotebookPreview key={activeChatId} id={activeChatId} onClose={()=>setMemoryOpen(false)} />}
               </div>
             ) : null}
           </div>
@@ -2140,6 +2199,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
                         contextIndex < (contextSummary?.coveredMessages ?? 0) + contextOmitted ? (
                       <span className="meta-tag">Omitido del contexto</span>
                     ) : null}
+                    {turn.role === 'assistant' && <NotebookActivity events={turn.notebookToolActivity} /> }
                     {turn.reasoningContent ? (
                       <details
                         style={{
@@ -2379,55 +2439,6 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
             </div>
           ) : null}
 
-          <details className="pg-context-controls">
-            <summary>Contexto ≈ {estimatedContextTokens.toLocaleString('es-ES')} tokens
-              {contextPct === null ? '' : ` · ${contextPct} %`}
-            </summary>
-            <div className="pg-context-fields">
-              <label>Al enviar
-                <select className="input" aria-label="Gestión de contexto al enviar" value={contextMode}
-                  disabled={sending || contextBusy}
-                  onChange={(event) => changeContextPolicy(event.target.value as typeof contextMode, contextThreshold, contextTarget)}>
-                  <option value="off">Desactivado</option>
-                  <option value="trim">Recorte automático</option>
-                  <option value="compact">Compactación automática</option>
-                </select>
-              </label>
-              <label>Umbral %
-                <input className="input" type="number" min={2} max={100} value={contextThreshold}
-                  disabled={sending || contextBusy}
-                  onChange={(event) => {
-                    const value = Math.max(2, Math.min(100, Math.trunc(Number(event.target.value) || 2)));
-                    changeContextPolicy(contextMode, value, Math.min(contextTarget, value - 1));
-                  }} />
-              </label>
-              <label>Objetivo %
-                <input className="input" type="number" min={1} max={contextThreshold - 1} value={contextTarget}
-                  disabled={sending || contextBusy}
-                  onChange={(event) => changeContextPolicy(contextMode, contextThreshold, Math.max(1,
-                    Math.min(contextThreshold - 1, Math.trunc(Number(event.target.value) || 1))))} />
-              </label>
-              <label>Turnos antiguos
-                <input className="input" type="number" min={1} max={100} value={contextTurnCount}
-                  disabled={sending || contextBusy}
-                  onChange={(event) => setContextTurnCount(Math.max(1,
-                    Math.min(100, Math.trunc(Number(event.target.value) || 1))))} />
-              </label>
-              <button type="button" className="btn btn-secondary btn-sm"
-                disabled={contextBusy || sending || activeChatInProgress || !selectedModel || !turns.length}
-                onClick={() => void manualContext('preview')}>Recortar próximo envío</button>
-              <button type="button" className="btn btn-secondary btn-sm"
-                disabled={contextBusy || sending || activeChatInProgress || !selectedModel || !activeChatId || !turns.length}
-                onClick={() => void manualContext('compact-only')}>Compactar ahora</button>
-              {pendingTrim !== null && <button type="button" className="btn btn-ghost btn-sm"
-                onClick={() => { setPendingTrim(null); setContextNotice(''); }}>Quitar recorte</button>}
-            </div>
-            <p className="field-hint">Estimación del texto y adjuntos. Compactar envía el texto de los turnos antiguos al modelo seleccionado para resumirlo.</p>
-            <p className="field-hint">Sistema: {estimatedSystemTokens} · Historial: {estimatedHistoryTokens} · Borrador: {estimatedDraftTokens} · Resumen: {estimatedSummaryTokens}</p>
-            {contextSummary && <details><summary>Ver resumen cifrado del chat</summary>
-              <p className="pg-context-summary-text">{contextSummary.text}</p>
-            </details>}
-          </details>
           {contextNotice && <p className="field-hint" role="status">{contextNotice}</p>}
 
           <form onSubmit={handleSendMessage} className="chat-composer">

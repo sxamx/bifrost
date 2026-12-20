@@ -1,4 +1,3 @@
-import { ProviderUrlForm } from './ProviderUrlForm';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../api';
 import type {
@@ -53,7 +52,7 @@ function canonicalAuthSummary(auth?: ProviderManifest['auth'] | null): string {
   });
 }
 
-type ProvidersSubView = 'installed' | 'marketplace' | 'local-json' | 'local-url';
+type ProvidersSubView = 'installed' | 'marketplace' | 'local-json';
 type MarketplaceCategoryFilter = 'all' | ProviderCategory;
 
 function formatProviderCategoryLabel(cat?: ProviderCategory): string {
@@ -823,15 +822,6 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
           <button
             type="button"
             role="tab"
-            aria-selected={subView === 'local-url'}
-            className={subView === 'local-url' ? 'subnav-btn active' : 'subnav-btn'}
-            onClick={() => setSubView('local-url')}
-          >
-            Agregar por URL
-          </button>
-          <button
-            type="button"
-            role="tab"
             aria-selected={subView === 'local-json'}
             className={`subnav-btn${subView === 'local-json' ? ' active' : ''}`}
             onClick={() => setSubView('local-json')}
@@ -1569,19 +1559,6 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
             </div>
           )}
         </section>
-      ) : null}
-
-      {subView === 'local-url' ? (
-        <ProviderUrlForm onCreated={async (id) => {
-          setFocusedProviderId(id);
-          setSubView('installed');
-          setGlobalBanner('Proveedor instalado. Agrega una clave para configurar su salida.');
-          try {
-            await refreshEverything();
-          } catch {
-            setGlobalError('El proveedor se guardó, pero no se pudo actualizar el listado.');
-          }
-        }} />
       ) : null}
 
       {subView === 'local-json' ? (

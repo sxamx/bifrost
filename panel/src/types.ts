@@ -180,7 +180,13 @@ export type PlaygroundMessageContentPart =
   | { type: 'text'; text: string }
   | { type: 'image_url'; image_url: { url: string; detail?: 'auto' | 'low' | 'high' } };
 
+export interface NotebookToolActivity {
+  tool: 'buscar_notas' | 'leer_bloc' | 'guardar_nota';
+  status: 'success' | 'error';
+  complete?: true;
+}
 export interface PlaygroundChatTurn {
+  notebookToolActivity?: NotebookToolActivity[];
   id: string;
   role: 'user' | 'assistant';
   content: string;
@@ -228,6 +234,7 @@ export interface PlaygroundChatRequest {
 }
 
 export interface PlaygroundChatResponse {
+  notebookToolActivity?: NotebookToolActivity[];
   content: string;
   reasoningContent?: string;
   model?: string;
@@ -254,6 +261,7 @@ export interface PlaygroundChatSettings {
 }
 
 export interface PlaygroundMessageMetrics {
+  notebookToolActivity?: NotebookToolActivity[];
   ttftMs?: number | null;
   tokensPerSec?: number | null;
   promptTokens?: number | null;
