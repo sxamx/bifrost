@@ -4949,6 +4949,7 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
   });
 
   app.on(['GET', 'PUT'], '/api/playground/chats/:id/notebook', async (c) => {
+    c.header('Cache-Control', 'no-store');
     const user = c.get('user');
     const chatId = c.req.param('id');
     try {

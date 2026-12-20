@@ -602,6 +602,46 @@ export async function handlePlaygroundChat(
   if (rawBody.context !== undefined && !contextRequest) {
     return jsonResponse({ error: 'Invalid context options.', code: 'invalid_context_options' }, 400);
   }
+  let notebookTurn: ReturnType<typeof createNotebookTurn> | null = null;
+  let notebookToolsEnabled = false;
+  if (boundChatId) {
+    try {
+      const state = loadNotebook(db, masterKey, user.id, boundChatId);
+      if (state.notebook.mode !== 'off') {
+        const modelIds = routeFlow ? routeFlow.graph.nodes.map((node) => node.modelFullId) : [effectiveModelFullId];
+        const capability = db.prepare('SELECT capabilities_json FROM models WHERE full_id = ?');
+        notebookToolsEnabled = modelIds.every((id) => {
+          const json = capability.get(id)?.capabilities_json;
+          return typeof json === 'string' && asRecord(JSON.parse(json)).tools === true;
+        });
+        if (state.notebook.mode === 'on_demand' && !notebookToolsEnabled) {
+          return jsonResponse({
+            error: 'On-demand notebook requires tool support from the selected model or route.',
+            code: 'notebook_tools_unsupported',
+          }, 400);
+        }
+        if (rawBody.tools !== undefined || rawBody.tool_choice !== undefined) {
+          return jsonResponse({
+            error: 'Custom tools and notebook tools cannot be combined.',
+            code: 'notebook_custom_tools_conflict',
+          }, 400);
+        }
+        notebookTurn = createNotebookTurn(db, masterKey, user.id, boundChatId, state);
+      }
+    } catch {
+      return jsonResponse({ error: 'Notebook unavailable.', code: 'notebook_unavailable' }, 409);
+    }
+  }
+
+  const notebookContextLength = notebookTurn
+    ? db.prepare('SELECT context_length FROM models WHERE full_id = ?')
+    : null;
+  const notebookLimits = notebookContextLength
+    ? (routeFlow ? routeFlow.graph.nodes.map((node) => node.modelFullId) : [effectiveModelFullId])
+      .map((id) => notebookContextLength.get(id)?.context_length)
+      .filter((limit): limit is number => typeof limit === 'number' && limit > 0)
+    : [];
+  const notebookLimit = notebookLimits.length ? Math.min(...notebookLimits) : null;
   let sentMessages = messages;
   let omittedMessageCount = 0;
   let contextHeaders: Record<string, string> = {};
@@ -609,10 +649,14 @@ export async function handlePlaygroundChat(
     const limit = routeFlow ? null : db.prepare(
       'SELECT context_length FROM models WHERE full_id = ?',
     ).get(effectiveModelFullId)?.context_length;
-    const contextLength = typeof limit === 'number' && limit > 0 ? limit : null;
+    const contextLength = notebookLimit ?? (typeof limit === 'number' && limit > 0 ? limit : null);
     const extras: Record<string, unknown> = {};
     for (const key of ['tools', 'tool_choice', 'response_format', 'chat_template_kwargs']) {
       if (rawBody[key] !== undefined) extras[key] = rawBody[key];
+    }
+    if (notebookTurn) {
+      extras.notebookInstruction = notebookTurn.instructions;
+      if (notebookToolsEnabled) extras.notebookTools = notebookTurn.tools;
     }
     const originalConversation = messages.filter((item) => item.role !== 'system');
     const isCompaction = contextRequest.action === 'compact' || contextRequest.action === 'compact-only';
@@ -730,37 +774,6 @@ export async function handlePlaygroundChat(
         'X-Bifrost-Context-Summarized': String(usable?.coveredMessages ?? 0),
         'X-Bifrost-Context-Estimated-Tokens': String(plan.details.remainingTokens),
       };
-    }
-  }
-
-  let notebookTurn: ReturnType<typeof createNotebookTurn> | null = null;
-  let notebookToolsEnabled = false;
-  if (boundChatId) {
-    try {
-      const state = loadNotebook(db, masterKey, user.id, boundChatId);
-      if (state.notebook.mode !== 'off') {
-        const modelIds = routeFlow ? routeFlow.graph.nodes.map((node) => node.modelFullId) : [effectiveModelFullId];
-        const capability = db.prepare('SELECT capabilities_json FROM models WHERE full_id = ?');
-        notebookToolsEnabled = modelIds.every((id) => {
-          const json = capability.get(id)?.capabilities_json;
-          return typeof json === 'string' && asRecord(JSON.parse(json)).tools === true;
-        });
-        if (state.notebook.mode === 'on_demand' && !notebookToolsEnabled) {
-          return jsonResponse({
-            error: 'On-demand notebook requires tool support from the selected model or route.',
-            code: 'notebook_tools_unsupported',
-          }, 400);
-        }
-        if (rawBody.tools !== undefined || rawBody.tool_choice !== undefined) {
-          return jsonResponse({
-            error: 'Custom tools and notebook tools cannot be combined.',
-            code: 'notebook_custom_tools_conflict',
-          }, 400);
-        }
-        notebookTurn = createNotebookTurn(db, masterKey, user.id, boundChatId, state);
-      }
-    } catch {
-      return jsonResponse({ error: 'Notebook unavailable.', code: 'notebook_unavailable' }, 409);
     }
   }
 
@@ -892,6 +905,25 @@ export async function handlePlaygroundChat(
     upstreamPayload.response_format = rawBody.response_format;
   }
 
+  function fitsNotebookContext(
+    requestMessages: Array<Record<string, unknown>>, extras: Record<string, unknown>,
+  ): boolean {
+    if (notebookLimit === null) return true;
+    const historicalToolCalls = requestMessages.flatMap((message) =>
+      Array.isArray(message.tool_calls) ? message.tool_calls : [],
+    );
+    const estimate = planPlaygroundContext(
+      requestMessages, notebookLimit, maxTokens,
+      { action: 'preview', triggerPct: 100, targetPct: 99, omitTurns: null },
+      historicalToolCalls.length ? { ...extras, historicalToolCalls } : extras,
+    ).details;
+    return estimate.estimatedTokens <= (estimate.inputBudget ?? Infinity);
+  }
+  const notebookContextError = () => jsonResponse({
+    error: 'Notebook context exceeds the selected model budget.',
+    code: 'notebook_context_limit',
+  }, 400);
+
   const startedAtMs = nowFn();
   let routerRes: Response;
   try {
@@ -901,6 +933,10 @@ export async function handlePlaygroundChat(
       let result: Response | null = null;
       for (let round = 0; round < 3; round++) {
         const tools = round < 2 ? notebookTurn.tools : undefined;
+        if (!fitsNotebookContext(notebookMessages, tools ? { tools } : {})) {
+          result = notebookContextError();
+          break;
+        }
         const current = await dispatch({
           ...upstreamPayload,
           messages: notebookMessages,
@@ -945,11 +981,13 @@ export async function handlePlaygroundChat(
         502,
       );
     } else {
-      routerRes = await dispatch(
-        upstreamPayload,
-        notebookTurn ? opts.signal : boundChatId ? undefined : opts.signal,
-        Boolean(notebookTurn),
-      );
+      routerRes = !fitsNotebookContext(upstreamPayload.messages as Array<Record<string, unknown>>, {})
+        ? notebookContextError()
+        : await dispatch(
+            upstreamPayload,
+            notebookTurn ? opts.signal : boundChatId ? undefined : opts.signal,
+            Boolean(notebookTurn),
+          );
     }
   } catch (err) {
     const errMsg = redactSecretsInText(

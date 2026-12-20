@@ -1898,7 +1898,9 @@ export async function importEncryptedBackup(
         db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(colliding.id);
         // Avoid accidentally cascade-deleting the acting admin's playground_chats when replacing own admin account
         if (actingUserId && colliding.id === actingUserId && u.role === 'admin') {
-          db.prepare(`UPDATE playground_chats SET user_id = ? WHERE user_id = ?`).run(
+          db.prepare(`UPDATE playground_chats
+            SET user_id = ?, encrypted_notebook = NULL, notebook_revision = notebook_revision + 1
+            WHERE user_id = ?`).run(
             u.id,
             colliding.id,
           );

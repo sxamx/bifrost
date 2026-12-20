@@ -215,6 +215,9 @@ describe('Ola 5 Regression Suite — Backups V2, Master Key Secrets, Draining, A
            VALUES ('chat-keep-1', ?, ?, 'openrouter/llama-3.3-70b:free', ?, ?)`,
         )
         .run(adminBId, encryptSecret('My Admin Chat', masterKeyB), nowSec, nowSec);
+      dbB.prepare(`UPDATE playground_chats
+        SET encrypted_notebook = ?, notebook_revision = 1 WHERE id = 'chat-keep-1'`)
+        .run(Buffer.from('opaque notebook fixture'));
 
       // Seed local usage_log with id = 1 on B (colliding AUTOINCREMENT ID!)
       dbB
@@ -286,10 +289,13 @@ describe('Ola 5 Regression Suite — Backups V2, Master Key Secrets, Draining, A
 
       // Verify acting admin's playground_chat was preserved under the new admin ID (not cascade-deleted!)
       const preservedChat = dbB
-        .prepare(`SELECT id, user_id FROM playground_chats WHERE id = 'chat-keep-1'`)
-        .get() as { id: string; user_id: string } | undefined;
+        .prepare(`SELECT id, user_id, encrypted_notebook, notebook_revision
+          FROM playground_chats WHERE id = 'chat-keep-1'`)
+        .get();
       assert.ok(preservedChat, 'Acting admin playground chat must not be cascade-deleted');
       assert.equal(preservedChat.user_id, adminAId);
+      assert.equal(preservedChat.encrypted_notebook, null);
+      assert.equal(preservedChat.notebook_revision, 2);
     } finally {
       dbA.close();
       dbB.close();

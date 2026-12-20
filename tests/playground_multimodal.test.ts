@@ -165,7 +165,9 @@ it('keeps notebook entries encrypted and retrieves them only during a model tool
     assert.equal(created.status, 201);
     const { chat } = await created.json() as { chat: { id: string } };
     const path = '/api/playground/chats/' + chat.id + '/notebook';
-    const initial = await (await fix.app.request(path, { headers })).json() as {
+    const initialResponse = await fix.app.request(path, { headers });
+    assert.equal(initialResponse.headers.get('Cache-Control'), 'no-store');
+    const initial = await initialResponse.json() as {
       revision: number; notebook: { mode: string };
     };
     assert.equal(initial.notebook.mode, 'off');
@@ -176,11 +178,25 @@ it('keeps notebook entries encrypted and retrieves them only during a model tool
           entries: [{ key: 'balance', value }] },
       }),
     };
-    assert.equal((await fix.app.request(path, update)).status, 200);
+    const saved = await fix.app.request(path, update);
+    assert.equal(saved.status, 200);
+    assert.equal(saved.headers.get('Cache-Control'), 'no-store');
     assert.equal((await fix.app.request(path, update)).status, 409);
     const row = fix.db.prepare('SELECT encrypted_notebook FROM playground_chats WHERE id = ?').get(chat.id);
     assert.ok(row?.encrypted_notebook instanceof Uint8Array);
     assert.ok(!Buffer.from(row.encrypted_notebook).includes(value));
+    fix.db.prepare('UPDATE models SET context_length = 4096 WHERE full_id = ?').run(fix.modelFullId);
+    const preview = await fix.app.request('/api/playground/chat', {
+      method: 'POST', headers, body: JSON.stringify({
+        chatId: chat.id, model: fix.modelFullId,
+        context: { action: 'preview' },
+        messages: [{ role: 'user', content: 'Check my notes.' }],
+      }),
+    });
+    assert.equal(preview.status, 200);
+    const previewBody = await preview.json() as { context: { extraTokens: number } };
+    assert.ok(previewBody.context.extraTokens > 100);
+    assert.equal(requests.length, 0);
     const response = await fix.app.request('/api/playground/chat', {
       method: 'POST', headers, body: JSON.stringify({
         chatId: chat.id, model: fix.modelFullId, stream: true,
