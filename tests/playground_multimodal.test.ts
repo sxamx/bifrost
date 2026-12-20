@@ -1586,6 +1586,48 @@ it('preserves seven confirmed notebook writes and rejects a subsequent tool batc
   }
 });
 
+it('blocks a router stream-options retry if notebook access was revoked in flight', async () => {
+  let requests = 0;
+  let revoke = () => {};
+  const fix = await setupMultimodalFixture({
+    fetchImpl: createOfflineFetch(async (input, init) => {
+      if (!String(input).endsWith('/chat/completions')) return undefined;
+      requests++;
+      if (requests === 1) {
+        return notebookSse(notebookChunk({ tool_calls: [{
+          index: 0, id: 'read', type: 'function',
+          function: { name: 'leer_bloc', arguments: '{}' },
+        }] }, 'tool_calls'), '[DONE]');
+      }
+      assert.match(String(init?.body), /private fixture/);
+      assert.match(String(init?.body), /stream_options/);
+      revoke();
+      return Response.json({ error: { message: 'stream_options is not supported' } }, { status: 400 });
+    }),
+  });
+  try {
+    const notebook = await createStreamingNotebook(fix);
+    const { db, masterKey, adminUserId } = fix;
+    const current = loadNotebook(db, masterKey, adminUserId, notebook.id);
+    saveNotebook(db, masterKey, adminUserId, notebook.id, current.revision, {
+      ...current.notebook, allowReadAll: true, entries: [{ key: 'fixture', value: 'private fixture' }],
+    });
+    revoke = () => {
+      const latest = loadNotebook(db, masterKey, adminUserId, notebook.id);
+      saveNotebook(db, masterKey, adminUserId, notebook.id, latest.revision, {
+        ...latest.notebook, allowReadAll: false,
+      });
+    };
+    const body = await (await notebook.send()).text();
+    assert.equal(requests, 2);
+    assert.match(body, /"code":"notebook_permission_changed"/);
+    assert.doesNotMatch(body, /private fixture/);
+  } finally {
+    await waitForPendingPlaygroundStreamsForTests();
+    fix.db.close();
+  }
+});
+
 it('keeps the HTTP quota error when a notebook stream cannot start', async () => {
   let calls = 0;
   const fix = await setupMultimodalFixture({

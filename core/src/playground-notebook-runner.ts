@@ -31,7 +31,7 @@ function fragment(value: unknown): string {
 
 function upstreamCode(error: unknown, status?: number): StopCode {
   const code = record(error).code;
-  if (code === 'upstream_tool_rejected') return code;
+  if (code === 'upstream_tool_rejected' || code === 'notebook_permission_changed') return code;
   if (status === 429 || code === 'upstream_rate_limited') return 'upstream_rate_limited';
   return status ? 'upstream_error' : 'upstream_stream_error';
 }

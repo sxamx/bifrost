@@ -565,6 +565,7 @@ export async function handlePlaygroundChat(
 
   const dispatch = async (
     payload: Record<string, unknown>, signal?: AbortSignal, privateContext = false,
+    canSendPrivateContext?: () => boolean,
   ) => routeFlow
       ? await executeRoutedChatCompletions({
           db,
@@ -579,6 +580,7 @@ export async function handlePlaygroundChat(
           requestedModel: effectiveModelFullId,
           requestBody: payload,
           privateContext,
+          canSendPrivateContext,
           signal,
           isGuestModelAllowed: (uId, mId) => isGuestModelAllowed(uId, mId),
           isProviderOrAllKeysDraining,
@@ -597,6 +599,7 @@ export async function handlePlaygroundChat(
           providerRow: providerRow!,
           requestBody: payload,
           privateContext,
+          canSendPrivateContext,
           signal,
         });
 
@@ -946,7 +949,8 @@ export async function handlePlaygroundChat(
       const runOptions = {
         turn,
         payload: upstreamPayload,
-        dispatch: (payload: Record<string, unknown>, signal: AbortSignal) => dispatch(payload, signal, true),
+        dispatch: (payload: Record<string, unknown>, signal: AbortSignal) =>
+          dispatch(payload, signal, true, turn.canContinue),
         fitsContext: fitsNotebookContext,
       };
       type NotebookResult = Extract<Awaited<ReturnType<typeof runNotebookTurn>>, { content: string }>;
@@ -1087,6 +1091,7 @@ export async function handlePlaygroundChat(
         upstreamPayload,
         boundChatId && wantsStream ? undefined : opts.signal,
         Boolean(notebookTurn),
+        notebookTurn?.canContinue,
       );
     }
   } catch (err) {

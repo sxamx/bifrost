@@ -1578,6 +1578,7 @@ export async function executeChatCompletions(options: {
   internalApiKeyId?: string | null;
   routeUsage?: RouteUsageOrigin;
   privateContext?: boolean;
+  canSendPrivateContext?: () => boolean;
   modelFullId: string;
   modelId: string;
   providerRow: Record<string, unknown>;
@@ -1600,6 +1601,7 @@ export async function executeChatCompletions(options: {
     internalApiKeyId = null,
     routeUsage,
     privateContext = false,
+    canSendPrivateContext,
     modelFullId,
     modelId,
     providerRow,
@@ -1824,6 +1826,9 @@ export async function executeChatCompletions(options: {
       init: RequestInit,
       mode: 'stream' | 'buffered' = 'buffered',
     ): Promise<Response> => {
+      if (canSendPrivateContext && !canSendPrivateContext()) {
+        return openAiErrorJson(PRIVATE_UPSTREAM_ERROR, 'invalid_request_error', 'notebook_permission_changed', 409);
+      }
       if (mode === 'stream') {
         // B1: Dedicated AbortController for HTTP response headers timeout only;
         // cleared immediately once headers resolve so long-running active SSE streams
@@ -2126,6 +2131,7 @@ export async function executeChatCompletions(options: {
               privateContext ? PRIVATE_UPSTREAM_ERROR : safeErr,
               'invalid_request_error',
               isModalityErr ? 'modality_not_supported'
+                : privateContext && rawCode === 'notebook_permission_changed' ? rawCode
                 : privateContext && isUpstreamToolRejection(rawCode) ? 'upstream_tool_rejected' : 'upstream_error',
               res.status,
             );
@@ -2615,6 +2621,7 @@ export async function executeChatCompletions(options: {
           privateContext ? PRIVATE_UPSTREAM_ERROR : nrf.message,
           'invalid_request_error',
           isModalityErr ? 'modality_not_supported'
+            : privateContext && nrf.rawCode === 'notebook_permission_changed' ? nrf.rawCode
             : privateContext && isUpstreamToolRejection(nrf.rawCode) ? 'upstream_tool_rejected' : 'upstream_error',
           nrf.status,
         );
@@ -4633,6 +4640,7 @@ export interface ExecuteRoutedChatCompletionsOptions {
   now: () => number;
   userId: string;
   privateContext?: boolean;
+  canSendPrivateContext?: () => boolean;
   userRole: 'admin' | 'guest';
   internalApiKeyId?: string | null;
   requestedModel: string;
@@ -4660,6 +4668,7 @@ export async function executeRoutedChatCompletions(
     userId,
     userRole,
     privateContext,
+    canSendPrivateContext,
     internalApiKeyId = null,
     requestedModel,
     requestBody,
@@ -4806,6 +4815,7 @@ export async function executeRoutedChatCompletions(
           userId,
           internalApiKeyId,
           privateContext,
+          canSendPrivateContext,
           routeUsage: { routeId, nodeId: node.id, executionId },
           modelFullId: modelRow.full_id,
           modelId: modelRow.model_id,
