@@ -1,3 +1,4 @@
+import {UrlProvider} from './ProviderAndRetentionControls';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../api';
 import type {
@@ -800,7 +801,7 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
           </p>
         </div>
 
-        <div className="subnav-bar" role="tablist" aria-label="Secciones de proveedores">
+        <div className="preview-provider-actions"><div className="subnav-bar" role="tablist" aria-label="Secciones de proveedores">
           <button
             type="button"
             role="tab"
@@ -828,7 +829,7 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
           >
             <span>Subir ficha JSON</span>
           </button>
-        </div>
+        </div><UrlProvider refresh={onProvidersChanged} onCreated={id => { setSubView('installed'); setFocusedProviderId(id); }}/></div>
       </header>
 
       {globalBanner ? (
@@ -962,7 +963,7 @@ export const ProvidersTab: React.FC<ProvidersTabProps> = ({
                 allModels.filter((m) => m.providerId === selectedProv.id && m.active !== false);
 
               const selectedCatalogEntry =
-                catalog.manifests.find((m) => m.id === selectedProv.id) ?? null;
+                selectedProv.sourceId === 'local-url' ? null : catalog.manifests.find((m) => m.id === selectedProv.id) ?? null;
 
               return (
                 <ProviderVaultCard

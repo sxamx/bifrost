@@ -1,3 +1,4 @@
+import {Retention} from './ProviderAndRetentionControls';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api';
 import type { SystemLogEntry } from '../types';
@@ -124,7 +125,7 @@ export const LogsTab: React.FC = () => {
             secretos.
           </p>
         </div>
-        <button
+        <div className="preview-header-actions"><button
           type="button"
           className="btn btn-secondary btn-sm"
           disabled={loading}
@@ -132,6 +133,7 @@ export const LogsTab: React.FC = () => {
         >
           {loading ? 'Actualizando…' : 'Refrescar logs'}
         </button>
+        <Retention/></div>
       </header>
 
       {errorMessage ? (

@@ -1,3 +1,4 @@
+import {ManualModels} from './ProviderAndRetentionControls';
 import React, { useEffect, useMemo, useState } from 'react';
 import { api, ApiError } from '../api';
 import type {
@@ -535,7 +536,7 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
             <span className="meta-tag">
               {provider.packageType === 'experimental-adapter'
                 ? 'Adaptador aislado'
-                : 'Ficha oficial JSON'}
+                : provider.sourceId === 'local-url' ? 'URL personalizada' : 'Ficha oficial JSON'}
             </span>
             <span className="meta-tag accent">
               {isStaticSource ? 'Catálogo estático' : 'Catálogo vía API'}
@@ -1015,6 +1016,7 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
             />
           </div>
 
+          <div className="preview-header-actions"><ManualModels provider={provider} models={models} refresh={onRefreshAll}/>
           {hasSavedKeys ? (
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               {!hasDetectedModels ? (
@@ -1049,7 +1051,7 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
                 </>
               )}
             </div>
-          ) : null}
+          ) : null}</div>
         </div>
 
         {reloadDiff ? (
@@ -1146,7 +1148,7 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
                           <span style={{ fontWeight: 700, fontSize: '0.88rem', color: 'var(--fg)' }}>
                             {m.name}
                           </span>
-                          {m.isFree ? <span className="meta-tag verified">Gratis</span> : null}
+                          <span className="preview-tags">{m.manual&&<span className="meta-tag">Manual</span>}{m.isFree ? <span className="meta-tag verified">Gratis</span> : null}</span>
                         </div>
                         <code
                           className="mono"
