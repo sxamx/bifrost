@@ -7,7 +7,7 @@ type ToolCall = { id: string; type: 'function'; function: { name: string; argume
 type StopCode =
   | 'tool_limit' | 'invalid_tool_call' | 'upstream_tool_rejected' | 'upstream_stream_error'
   | 'output_limit' | 'no_visible_text' | 'notebook_context_limit' | 'notebook_timeout'
-  | 'upstream_rate_limited' | 'upstream_error';
+  | 'upstream_rate_limited' | 'upstream_error' | 'notebook_permission_changed' | 'notebook_changed';
 type Progress = { phase: 'retrying' | 'closing'; code: StopCode };
 
 const MAX_FRAME_CHARS = 1_048_576;
@@ -170,6 +170,7 @@ export async function runNotebookTurn(opts: {
   async function request(roundMessages: Message[], tools: Turn['tools'] | undefined, requestSignal: AbortSignal,
     onDelta: (text: string, reasoning: string) => void, closing = false) {
     requestSignal.throwIfAborted();
+    if (!turn.canContinue()) throw new RoundError('notebook_permission_changed');
     if (!opts.fitsContext(roundMessages, Boolean(tools))) throw new RoundError('notebook_context_limit');
     const roundPayload: Message = {
       ...payload,
@@ -227,13 +228,19 @@ export async function runNotebookTurn(opts: {
         throw new RoundError('tool_limit');
       }
       messages.push({ role: 'assistant', content: result.content || null, tool_calls: result.calls });
-      for (const call of result.calls) {
+      for (const [index, call] of result.calls.entries()) {
+        const output = turn.execute(call.function.name, call.function.arguments);
         messages.push({
           role: 'tool',
           tool_call_id: call.id,
-          content: turn.execute(call.function.name, call.function.arguments),
+          content: output,
         });
         opts.onActivity?.(turn.activity.at(-1)!);
+        const code = record(JSON.parse(output)).code;
+        if (code === 'notebook_permission_changed' || code === 'notebook_changed') {
+          skippedCalls = result.calls.length - index - 1;
+          throw new RoundError(code);
+        }
       }
     } catch (error) {
       const failure = error instanceof RoundError ? error : null;

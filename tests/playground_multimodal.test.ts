@@ -6,6 +6,7 @@ import { createApp } from '../core/src/app.js';
 import { encryptSecret, generateInternalApiKey } from '../core/src/crypto.js';
 import { loadNotebook, saveNotebook } from '../core/src/playground-notebook.js';
 import { createNotebookTurn } from '../core/src/playground-notebook-tools.js';
+import { runNotebookTurn } from '../core/src/playground-notebook-runner.js';
 import { openDatabase } from '../core/src/db.js';
 import {
   DEFAULT_PLAYGROUND_SYSTEM_PROMPT,
@@ -1391,6 +1392,43 @@ it('returns actionable notebook results without exposing keys after permission r
     assert.equal(full.code, 'notebook_full');
     assert.match(full.message, /confirmation/);
     assert.equal(load().notebook.entries.length, 3);
+
+    configure({ contextTokens: 512, entries: [{ key: 'readable', value: 'private fixture' }] });
+    let upstreamRequests = 0;
+    const result = await runNotebookTurn({
+      turn: begin(),
+      payload: { messages: [{ role: 'system', content: '' }], stream: true },
+      fitsContext: () => true,
+      dispatch: async () => {
+        upstreamRequests++;
+        return notebookSse(notebookChunk({ tool_calls: [{
+          index: 0, id: 'read', type: 'function', function: { name: 'leer_bloc', arguments: '{}' },
+        }] }, 'tool_calls'), '[DONE]');
+      },
+      onActivity() { configure({ allowReadAll: false }); },
+    });
+    assert.equal(upstreamRequests, 1, 'do not replay the completed read after revocation');
+    assert.deepEqual(result.report, {
+      status: 'incomplete', code: 'notebook_permission_changed', confirmed: 1, rejected: 0, skippedCalls: 0,
+    });
+
+    configure({ allowReadAll: true });
+    const stale = await runNotebookTurn({
+      turn: begin(),
+      payload: { messages: [{ role: 'system', content: '' }], stream: true },
+      fitsContext: () => true,
+      dispatch: async () => {
+        configure({ entries: [{ key: 'newer', value: 'fixture' }] });
+        return notebookSse(notebookChunk({ tool_calls: ['one', 'two'].map((key, index) => ({
+          index, id: key, type: 'function',
+          function: { name: 'guardar_nota', arguments: JSON.stringify({ key, value: 'fixture' }) },
+        })) }, 'tool_calls'), '[DONE]');
+      },
+    });
+    assert.deepEqual(stale.report, {
+      status: 'incomplete', code: 'notebook_changed', confirmed: 0, rejected: 1, skippedCalls: 1,
+    });
+    assert.deepEqual(load().notebook.entries.map(({ key }) => key), ['newer']);
   } finally {
     fix.db.close();
   }

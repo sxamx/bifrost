@@ -78,6 +78,7 @@ export function createNotebookTurn(
   let state = initial;
   let remainingBytes = state.notebook.contextTokens * 4;
   let calls = 0;
+  let accessReduced = false;
   const offeredTools = () => functions
     .filter((item) => state.notebook.mode !== 'off' &&
       (item.name !== NOTEBOOK_READ_ALL_TOOL || state.notebook.allowReadAll))
@@ -121,6 +122,7 @@ export function createNotebookTurn(
     const previous = state.notebook;
     const next = latest.notebook;
     const spent = previous.contextTokens * 4 - remainingBytes;
+    accessReduced ||= restricted(previous, next);
     state = latest;
     remainingBytes = Math.max(0, next.contextTokens * 4 - spent);
     readEntries.clear();
@@ -147,6 +149,11 @@ export function createNotebookTurn(
       keysLimited: changes.addedKeys.length + changes.updatedKeys.length + changes.removedKeys.length <
         added.length + updated.length + removed.length,
     };
+  }
+
+  function restricted(previous: NotebookState['notebook'], next: NotebookState['notebook']) {
+    return next.mode === 'off' || (previous.mode === 'always' && next.mode !== 'always') ||
+      (previous.allowReadAll && !next.allowReadAll) || next.contextTokens < previous.contextTokens;
   }
 
   const full = () => failure('notebook_full', 'The note was not saved because the notebook is full. Suggest shortening or removing notes. Before changing or deleting existing notes, ask for confirmation unless the user already authorized that change.');
@@ -258,5 +265,13 @@ export function createNotebookTurn(
     },
     get tools() { return offeredTools(); },
     execute, activity, remainingCalls: () => MAX_NOTEBOOK_TOOL_CALLS - calls,
+    canContinue() {
+      if (accessReduced) return false;
+      try {
+        return !restricted(state.notebook, loadNotebook(db, masterKey, userId, chatId).notebook);
+      } catch {
+        return false;
+      }
+    },
   };
 }
