@@ -1,5 +1,6 @@
 import { loadNotebook } from './playground-notebook.js';
 import { createNotebookTurn } from './playground-notebook-tools.js';
+import { runNotebookTurn } from './playground-notebook-runner.js';
 import {
   attachContextSummary,
   formatContextSummaryPrefix,
@@ -27,6 +28,7 @@ import {
   type PlaygroundChatSettings,
   type PlaygroundImageAttachment,
   type PlaygroundMessageMetrics,
+  type NotebookTurnReport,
 } from './playground-history.js';
 import {
   computeTokensPerSec,
@@ -562,7 +564,8 @@ export async function handlePlaygroundChat(
   }
 
   const dispatch = async (
-    payload: Record<string, unknown>, signal?: AbortSignal, privateBufferedContext = false,
+    payload: Record<string, unknown>, signal?: AbortSignal, privateContext = false,
+    canSendPrivateContext?: () => boolean,
   ) => routeFlow
       ? await executeRoutedChatCompletions({
           db,
@@ -576,7 +579,8 @@ export async function handlePlaygroundChat(
           userRole: user.role,
           requestedModel: effectiveModelFullId,
           requestBody: payload,
-          privateBufferedContext,
+          privateContext,
+          canSendPrivateContext,
           signal,
           isGuestModelAllowed: (uId, mId) => isGuestModelAllowed(uId, mId),
           isProviderOrAllKeysDraining,
@@ -594,7 +598,8 @@ export async function handlePlaygroundChat(
           modelId: modelRow!.model_id,
           providerRow: providerRow!,
           requestBody: payload,
-          privateBufferedContext,
+          privateContext,
+          canSendPrivateContext,
           signal,
         });
 
@@ -787,6 +792,7 @@ export async function handlePlaygroundChat(
     content: string,
     reasoningContent: string | null,
     metrics: PlaygroundMessageMetrics | null,
+    report?: NotebookTurnReport,
   ) => {
     if (!boundChatId) return;
     const safeContent = truncatePlaygroundText(content, MAX_PLAYGROUND_MESSAGE_CONTENT_LENGTH);
@@ -809,6 +815,7 @@ export async function handlePlaygroundChat(
         },
         Math.floor(nowFn() / 1000),
         notebookTurn?.activity,
+        report,
       );
     } catch {
       // Chat may have been deleted concurrently while generating
@@ -876,7 +883,7 @@ export async function handlePlaygroundChat(
     messages: notebookTurn
       ? [{ role: 'system', content: notebookTurn.instructions }, ...sentMessages]
       : sentMessages,
-    stream: notebookTurn ? false : wantsStream,
+    stream: wantsStream,
   };
   if (temperature !== undefined) {
     upstreamPayload.temperature = temperature;
@@ -907,16 +914,22 @@ export async function handlePlaygroundChat(
   }
 
   function fitsNotebookContext(
-    requestMessages: Array<Record<string, unknown>>, extras: Record<string, unknown>,
+    requestMessages: Array<Record<string, unknown>>, includeTools: boolean,
   ): boolean {
     if (notebookLimit === null) return true;
     const historicalToolCalls = requestMessages.flatMap((message) =>
       Array.isArray(message.tool_calls) ? message.tool_calls : [],
     );
+    const extras = {
+      ...(includeTools ? { tools: notebookTurn?.tools } : {}),
+      ...(historicalToolCalls.length ? { historicalToolCalls } : {}),
+      response_format: upstreamPayload.response_format,
+      chat_template_kwargs: upstreamPayload.chat_template_kwargs,
+    };
     const estimate = planPlaygroundContext(
       requestMessages, notebookLimit, maxTokens,
       { action: 'preview', triggerPct: 100, targetPct: 99, omitTurns: null },
-      historicalToolCalls.length ? { ...extras, historicalToolCalls } : extras,
+      extras,
     ).details;
     return estimate.estimatedTokens <= (estimate.inputBudget ?? Infinity);
   }
@@ -928,67 +941,158 @@ export async function handlePlaygroundChat(
   const startedAtMs = nowFn();
   let routerRes: Response;
   try {
-    if (notebookTurn && notebookToolsEnabled) {
-      const notebookMessages = upstreamPayload.messages as Array<Record<string, unknown>>;
-      const signal = opts.signal;
-      let result: Response | null = null;
-      for (let round = 0; round < 3; round++) {
-        const tools = round < 2 ? notebookTurn.tools : undefined;
-        if (!fitsNotebookContext(notebookMessages, tools ? { tools } : {})) {
-          result = notebookContextError();
-          break;
+    const initialMessages = upstreamPayload.messages as Array<Record<string, unknown>>;
+    if (!fitsNotebookContext(initialMessages, notebookToolsEnabled)) {
+      routerRes = notebookContextError();
+    } else if (notebookTurn && notebookToolsEnabled) {
+      const turn = notebookTurn;
+      const runOptions = {
+        turn,
+        payload: upstreamPayload,
+        dispatch: (payload: Record<string, unknown>, signal: AbortSignal) =>
+          dispatch(payload, signal, true, turn.canContinue),
+        fitsContext: fitsNotebookContext,
+      };
+      type NotebookResult = Extract<Awaited<ReturnType<typeof runNotebookTurn>>, { content: string }>;
+      function finishNotebook(result: NotebookResult, firstTokenMs: number | null) {
+        const durationMs = Math.max(1, nowFn() - startedAtMs);
+        const ttftMs = firstTokenMs ?? durationMs;
+        const promptTokens = result.usage.prompt_tokens || estimateMessagesPromptTokens(initialMessages);
+        const completionTokens = result.usage.completion_tokens || Math.ceil(result.content.length / 4);
+        const reasoningTokens = result.usage.reasoning_tokens;
+        const cachedTokens = result.usage.cached_tokens;
+        const tokensPerSec = computeTokensPerSec(completionTokens, reasoningTokens, durationMs);
+        const metrics: PlaygroundMessageMetrics = { ttftMs, tokensPerSec, promptTokens, completionTokens, reasoningTokens };
+        persistAssistantMessageSafe(result.content, result.reasoning || null, metrics, result.report);
+        if (result.report.status === 'incomplete') {
+          writeSystemLog(db, 'warn', 'system', 'Playground notebook turn incomplete.', {
+            modelFullId: effectiveModelFullId,
+            providerId: effectiveProviderId,
+            ...result.report,
+          }, Math.floor(nowFn() / 1000));
         }
-        const current = await dispatch({
-          ...upstreamPayload,
-          messages: notebookMessages,
-          ...(tools ? { tools, tool_choice: 'auto' } : {}),
-        }, signal, true);
-        if (!current.ok) {
-          result = current;
-          break;
-        }
-        const data = asRecord(await current.json());
-        const first = Array.isArray(data.choices) ? asRecord(data.choices[0]) : {};
-        const message = asRecord(first.message);
-        const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
-        if (calls.length === 0) {
-          result = new Response(JSON.stringify(data), { status: current.status, headers: current.headers });
-          break;
-        }
-        if (!tools || calls.length > 3 || signal?.aborted) break;
-        const toolCalls = calls.map((raw) => {
-          const call = asRecord(raw);
-          const details = asRecord(call.function);
-          return typeof call.id === 'string' && call.id.length > 0 && call.id.length <= 256 &&
-            typeof details.name === 'string' && typeof details.arguments === 'string' &&
-            details.arguments.length <= 4096
-            ? { id: call.id, type: 'function', function: { name: details.name, arguments: details.arguments } }
-            : null;
+        return {
+          model: effectiveModelFullId,
+          resolvedModel: result.headers.get('x-bifrost-resolved-model') ?? effectiveModelFullId,
+          reasoningEffort,
+          ttftMs,
+          ttft_ms: ttftMs,
+          tokensPerSec,
+          tokens_per_sec: tokensPerSec,
+          durationMs,
+          notebookTurn: result.report,
+          ...(turn.activity.length ? { notebookToolActivity: turn.activity } : {}),
+          usage: {
+            promptTokens, completionTokens, reasoningTokens, cachedTokens,
+            totalTokens: promptTokens + completionTokens + reasoningTokens,
+            prompt_tokens: promptTokens,
+            completion_tokens: completionTokens,
+            total_tokens: promptTokens + completionTokens + reasoningTokens,
+            cached_tokens: cachedTokens,
+            completion_tokens_details: { reasoning_tokens: reasoningTokens },
+          },
+        };
+      }
+
+      if (wantsStream) {
+        const encoder = new TextEncoder();
+        let open = true;
+        let signalReady!: (value: Headers | Response) => void;
+        const ready = new Promise<Headers | Response>((resolve) => { signalReady = resolve; });
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const send = (data: Record<string, unknown> | '[DONE]') => {
+              if (open) controller.enqueue(encoder.encode(
+                'data: ' + (typeof data === 'string' ? data : JSON.stringify(data)) + '\n\n',
+              ));
+            };
+            const emit = (delta: Record<string, unknown>) => send({
+              object: 'chat.completion.chunk',
+              model: effectiveModelFullId,
+              choices: [{ index: 0, delta, finish_reason: null }],
+            });
+            let firstTokenMs: number | null = null;
+            let failedBeforeStream = false;
+            const task = runNotebookTurn({
+              ...runOptions,
+              onUpstreamReady: signalReady,
+              onDelta(text, reasoning) {
+                if (firstTokenMs === null) firstTokenMs = Math.max(1, nowFn() - startedAtMs);
+                emit({ ...(text ? { content: text } : {}), ...(reasoning ? { reasoning_content: reasoning } : {}) });
+              },
+              onActivity(activity) {
+                send({ object: 'bifrost.playground.notebook', activity });
+              },
+              onProgress(progress) {
+                send({ object: 'bifrost.playground.notebook', ...progress });
+              },
+            }).then((result) => {
+              if (result.response) {
+                failedBeforeStream = true;
+                signalReady(result.response);
+                return;
+              }
+              send({ object: 'bifrost.playground.metrics', ...finishNotebook(result, firstTokenMs) });
+              signalReady(result.headers);
+            }).catch(() => {
+              const content = 'Notebook provider request failed.';
+              persistAssistantMessageSafe(content, null, { error: content, errorCode: 'upstream_error' });
+              emit({ content });
+              signalReady(new Headers());
+            }).finally(() => {
+              if (boundChatId && !failedBeforeStream) markChatGenerating(boundChatId, false);
+              send('[DONE]');
+              if (open) controller.close();
+            });
+            pendingStreamTasks.add(task);
+            void task.then(() => pendingStreamTasks.delete(task), () => pendingStreamTasks.delete(task));
+          },
+          cancel() {
+            // Finish and persist confirmed activity when the browser tab closes.
+            open = false;
+          },
         });
-        if (toolCalls.some((call) => call === null)) break;
-        const validCalls = toolCalls.filter((call) => call !== null);
-        if (new Set(validCalls.map((call) => call.id)).size !== validCalls.length) break;
-        notebookMessages.push({ role: 'assistant', content: null, tool_calls: validCalls });
-        for (const call of validCalls) {
-          notebookMessages.push({
-            role: 'tool',
-            tool_call_id: call.id,
-            content: notebookTurn.execute(call.function.name, call.function.arguments),
+        const upstream = await ready;
+        if (!(upstream instanceof Response)) {
+          return new Response(stream, {
+            headers: {
+              'Content-Type': 'text/event-stream; charset=utf-8',
+              'Cache-Control': 'no-cache, no-transform',
+              Connection: 'keep-alive',
+              'X-Accel-Buffering': 'no',
+              ...extractRouteHeaders(upstream),
+              ...contextHeaders,
+            },
           });
         }
+        await stream.cancel();
+        routerRes = upstream;
+      } else {
+        const result = await runNotebookTurn({ ...runOptions, signal: opts.signal });
+        if (!result.response) {
+          const data = finishNotebook(result, null);
+          if (boundChatId) markChatGenerating(boundChatId, false);
+          return jsonResponse({
+            ...data,
+            content: result.content,
+            ...(result.reasoning ? { reasoningContent: result.reasoning } : {}),
+            choices: [{
+              index: 0,
+              message: { role: 'assistant', content: result.content,
+                ...(result.reasoning ? { reasoning_content: result.reasoning } : {}) },
+              finish_reason: 'stop',
+            }],
+          }, 200, { ...extractRouteHeaders(result.headers), ...contextHeaders });
+        }
+        routerRes = result.response;
       }
-      routerRes = result ?? jsonResponse(
-        { error: 'Notebook tool call limit or response format was invalid.', code: 'notebook_tool_limit' },
-        502,
-      );
     } else {
-      routerRes = !fitsNotebookContext(upstreamPayload.messages as Array<Record<string, unknown>>, {})
-        ? notebookContextError()
-        : await dispatch(
-            upstreamPayload,
-            notebookTurn ? opts.signal : boundChatId ? undefined : opts.signal,
-            Boolean(notebookTurn),
-          );
+      routerRes = await dispatch(
+        upstreamPayload,
+        boundChatId && wantsStream ? undefined : opts.signal,
+        Boolean(notebookTurn),
+        notebookTurn?.canContinue,
+      );
     }
   } catch (err) {
     const errMsg = redactSecretsInText(
@@ -1056,7 +1160,7 @@ export async function handlePlaygroundChat(
   // Streaming SSE response: pipe upstream SSE frames directly and inject telemetry summary before [DONE].
   // When boundChatId is set (HU-43b), reading from upstream is decoupled from the client socket so
   // browser disconnects/tab switches never abort upstream reading or server-side persistence.
-  if (wantsStream && !notebookTurn && routerRes.body) {
+  if (wantsStream && routerRes.body && routerRes.headers.get('content-type')?.includes('text/event-stream')) {
     const reader = routerRes.body.getReader();
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
