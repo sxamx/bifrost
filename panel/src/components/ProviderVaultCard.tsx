@@ -205,9 +205,6 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
   const [keyTestResults, setKeyTestResults] = useState<Record<string, ProviderKeyTestResult>>({});
 
   const [syncingModels, setSyncingModels] = useState(false);
-  const [manualModelId, setManualModelId] = useState('');
-  const [manualModelOperation, setManualModelOperation] = useState<'add' | 'remove' | null>(null);
-  const [manualModelError, setManualModelError] = useState<string | null>(null);
   const [reloadDiff, setReloadDiff] = useState<ModelSyncDiff | null>(null);
   const [detectBanner, setDetectBanner] = useState<string | null>(null);
   const [cardError, setCardError] = useState<string | null>(null);
@@ -444,29 +441,6 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
       );
     } finally {
       setSyncingModels(false);
-    }
-  }
-
-  async function handleManualModel(operation: 'add' | 'remove') {
-    const modelId = manualModelId.trim();
-    if (!modelId || manualModelOperation || syncingModels) return;
-    setManualModelError(null);
-    setDetectBanner(null);
-    setReloadDiff(null);
-    setManualModelOperation(operation);
-    try {
-      await api.setManualProviderModel(provider.id, modelId, operation);
-      setManualModelId('');
-      setDetectBanner(operation === 'add' ? 'Modelo agregado.' : 'Alta manual retirada.');
-      await onRefreshAll();
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 409 && operation === 'add') {
-        setManualModelError('El proveedor no permite registrar este modelo como gratuito. Comprueba el identificador y las condiciones de acceso.');
-      } else {
-        setManualModelError(err instanceof ApiError ? err.message : 'No se pudo actualizar el modelo manual.');
-      }
-    } finally {
-      setManualModelOperation(null);
     }
   }
 
@@ -1047,7 +1021,7 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
-                  disabled={syncingModels || manualModelOperation !== null}
+                  disabled={syncingModels}
                   onClick={handleDetectModels}
                 >
                   {syncingModels ? 'Detectando modelos…' : 'Detectar modelos'}
@@ -1058,7 +1032,7 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      disabled={syncingModels || manualModelOperation !== null}
+                      disabled={syncingModels}
                       onClick={handleDetectModels}
                     >
                       {syncingModels ? 'Detectando…' : 'Detectar modelos'}
@@ -1067,7 +1041,7 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm"
-                    disabled={syncingModels || manualModelOperation !== null}
+                    disabled={syncingModels}
                     onClick={handleReloadModels}
                   >
                     {syncingModels ? 'Recargando…' : 'Recargar modelos'}
@@ -1099,36 +1073,6 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
             <span>{detectBanner}</span>
           </div>
         ) : null}
-
-        {isStaticSource ? null : (
-          <form onSubmit={(event) => {
-            event.preventDefault();
-            void handleManualModel('add');
-          }}>
-            <label htmlFor="provider-manual-model-id" className="field-label">ID del modelo manual</label>
-            <div className="manual-model-control">
-              <input
-                id="provider-manual-model-id"
-                className="input"
-                value={manualModelId}
-                maxLength={256}
-                autoComplete="off"
-                disabled={manualModelOperation !== null}
-                onChange={(event) => setManualModelId(event.target.value)}
-              />
-              <button type="submit" className="btn btn-secondary btn-sm"
-                disabled={!manualModelId.trim() || syncingModels || manualModelOperation !== null}>
-                {manualModelOperation === 'add' ? 'Agregando…' : 'Agregar modelo'}
-              </button>
-              <button type="button" className="btn btn-ghost btn-sm"
-                disabled={!manualModelId.trim() || syncingModels || manualModelOperation !== null}
-                onClick={() => void handleManualModel('remove')}>
-                {manualModelOperation === 'remove' ? 'Retirando…' : 'Retirar alta'}
-              </button>
-            </div>
-            {manualModelError ? <p className="field-error" role="alert">{manualModelError}</p> : null}
-          </form>
-        )}
 
         {models.length === 0 ? (
           <p className="field-hint">
@@ -1202,8 +1146,7 @@ export const ProviderVaultCard: React.FC<ProviderVaultCardProps> = ({
                           <span style={{ fontWeight: 700, fontSize: '0.88rem', color: 'var(--fg)' }}>
                             {m.name}
                           </span>
-                          {m.manual ? <span className="meta-tag">Manual</span> :
-                            m.isFree ? <span className="meta-tag verified">Gratis</span> : null}
+                          {m.isFree ? <span className="meta-tag verified">Gratis</span> : null}
                         </div>
                         <code
                           className="mono"

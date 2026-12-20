@@ -1,4 +1,3 @@
-import { RouteStatistics } from './routes/RouteStatistics';
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { copyTextToClipboard } from '../clipboard';
@@ -1603,7 +1602,6 @@ function RoutesWorkspace({
           </div>
         </fieldset>
       )}
-      {!isNew && hasDraft && <RouteStatistics key={draft.id} route={draft} />}
       {confirmationModal}
     </>
   );

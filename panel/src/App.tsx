@@ -1,4 +1,3 @@
-import { RetentionSettings } from './components/RetentionSettings';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from './api';
 import { copyTextToClipboard } from './clipboard';
@@ -28,7 +27,7 @@ import type {
   ProviderSummary,
 } from './types';
 
-type ActiveTab = ExistingActiveTab | 'routes' | 'docs' | 'settings';
+type ActiveTab = ExistingActiveTab | 'routes' | 'docs';
 type BootStage = 'loading' | 'error' | 'setup' | 'invite' | 'login' | 'authenticated';
 type PaletteKey = 'obsidian' | 'stone' | 'nordic';
 type ThemeMode = 'dark' | 'light';
@@ -157,14 +156,6 @@ function renderTabIcon(tab: ActiveTab): React.ReactNode {
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
           <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
           <circle cx="9" cy="7" r="4" />
-        </svg>
-      );
-    case 'settings':
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-          <path d="M4 7h16M4 17h16" />
-          <circle cx="9" cy="7" r="2" fill="var(--surface)" />
-          <circle cx="15" cy="17" r="2" fill="var(--surface)" />
         </svg>
       );
     case 'logs':
@@ -683,7 +674,6 @@ export const App: React.FC = () => {
             { id: 'logs', label: 'Logs' },
             { id: 'users', label: 'Usuarios' },
             { id: 'backups', label: 'Respaldos' },
-            { id: 'settings', label: 'Configuración' },
           ]
         : [],
     [isAdmin, effectiveProvidersCount, nodes.length]
@@ -1159,7 +1149,6 @@ export const App: React.FC = () => {
 
         {activeTab === 'users' && isAdmin ? <UsersTab key={`users-${workspaceVersion}`} /> : null}
 
-        {activeTab === 'settings' && isAdmin ? <RetentionSettings /> : null}
         {activeTab === 'logs' && isAdmin ? <LogsTab key={`logs-${workspaceVersion}`} /> : null}
 
         {activeTab === 'backups' && isAdmin ? (

@@ -51,6 +51,7 @@ import type {
   PlaygroundChatMessage,
   PlaygroundChatRequest,
   PlaygroundChatResponse,
+  NotebookToolActivity,
   PlaygroundChatSettings,
   PlaygroundChatSummary,
   PlaygroundImageAttachment,
@@ -1656,6 +1657,7 @@ export const api = {
       content,
       reasoningContent,
       model: typeof r.model === 'string' ? r.model : input.model,
+      notebookToolActivity: normalizeNotebookToolActivity(r.notebookToolActivity),
       ttftMs:
         typeof rawTtft === 'number' && Number.isFinite(rawTtft) ? rawTtft : elapsedMs,
       tokensPerSec:
@@ -3394,11 +3396,26 @@ function normalizePlaygroundChatSummary(raw: unknown): PlaygroundChatSummary {
   };
 }
 
+function normalizeNotebookToolActivity(raw: unknown): NotebookToolActivity[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const events: NotebookToolActivity[] = [];
+  for (const item of raw.slice(0, 6)) {
+    const event = asRecord(item);
+    if (event.tool !== 'buscar_notas' && event.tool !== 'leer_bloc' && event.tool !== 'guardar_nota') continue;
+    if (event.status !== 'success' && event.status !== 'error') continue;
+    events.push({tool: event.tool, status: event.status,
+      ...(event.tool === 'leer_bloc' && event.status === 'success' && event.complete === true ? {complete: true as const} : {})});
+  }
+  return events.length ? events : undefined;
+}
+
 function normalizePlaygroundMessageMetrics(raw: unknown): PlaygroundMessageMetrics | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const r = asRecord(raw);
   const out: PlaygroundMessageMetrics = {};
-  let hasAny = false;
+  const notebookToolActivity = normalizeNotebookToolActivity(r.notebookToolActivity);
+  if (notebookToolActivity) out.notebookToolActivity = notebookToolActivity;
+  let hasAny = Boolean(notebookToolActivity);
   if ('ttftMs' in r) {
     out.ttftMs = asNullableNum(r.ttftMs);
     hasAny = true;
