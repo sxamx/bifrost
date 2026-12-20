@@ -875,6 +875,12 @@ function isInlineSseRateLimitError(rawError: unknown): boolean {
   );
 }
 
+const PRIVATE_UPSTREAM_ERROR = 'Upstream provider request failed.';
+
+function isUpstreamToolRejection(code: unknown): boolean {
+  return code === 'tool_use_failed' || code === 'tool_call_failed' || code === 'invalid_tool_call';
+}
+
 function classifyNonRetryableSseClientError(
   rawError: unknown,
   rawSecret?: string | null,
@@ -1571,7 +1577,7 @@ export async function executeChatCompletions(options: {
   userId: string;
   internalApiKeyId?: string | null;
   routeUsage?: RouteUsageOrigin;
-  privateBufferedContext?: boolean;
+  privateContext?: boolean;
   modelFullId: string;
   modelId: string;
   providerRow: Record<string, unknown>;
@@ -1593,7 +1599,7 @@ export async function executeChatCompletions(options: {
     userId,
     internalApiKeyId = null,
     routeUsage,
-    privateBufferedContext = false,
+    privateContext = false,
     modelFullId,
     modelId,
     providerRow,
@@ -1639,7 +1645,7 @@ export async function executeChatCompletions(options: {
     );
   }
 
-  const isStream = !privateBufferedContext && requestBody.stream === true;
+  const isStream = requestBody.stream === true;
   const sanitizedBody = filterChatCompletionsBody(requestBody, isStream);
   const originalMessages = Array.isArray(sanitizedBody.messages)
     ? (sanitizedBody.messages as Array<Record<string, unknown>>)
@@ -1949,7 +1955,6 @@ export async function executeChatCompletions(options: {
     // Mode 1: Non-Streaming (stream: false) with HU-09 Failover + Exit Node Tunnel
     // =========================================================================
     if (!isStream) {
-      const privateErrorMessage = 'Upstream provider request failed.';
       const triedKeyIds = new Set<string>();
       let lastStatus: number | null = null;
       let lastErrorMsg = 'Upstream provider request failed.';
@@ -1987,7 +1992,7 @@ export async function executeChatCompletions(options: {
           } catch (err) {
             if (err instanceof UpstreamSsrfError) {
               return openAiErrorJson(
-                privateBufferedContext ? privateErrorMessage : redactWithRawSecret(err.message, rawSecret),
+                privateContext ? PRIVATE_UPSTREAM_ERROR : redactWithRawSecret(err.message, rawSecret),
                 'invalid_request_error',
                 'ssrf_blocked',
                 400,
@@ -2004,7 +2009,7 @@ export async function executeChatCompletions(options: {
             const msg = err instanceof Error ? err.message : String(err);
             lastStatus = null;
             lastWasNetwork = true;
-            lastErrorMsg = privateBufferedContext ? privateErrorMessage : redactWithRawSecret(`Network/tunnel error: ${msg}`, rawSecret).slice(
+            lastErrorMsg = privateContext ? PRIVATE_UPSTREAM_ERROR : redactWithRawSecret(`Network/tunnel error: ${msg}`, rawSecret).slice(
               0,
               300,
             );
@@ -2045,7 +2050,7 @@ export async function executeChatCompletions(options: {
             lastStatus = res.status;
             lastWasNetwork = false;
             const { safeMessage: safeErr } = await extractSafeUpstreamErrorMessage(res, rawSecret);
-            lastErrorMsg = privateBufferedContext ? privateErrorMessage : redactWithRawSecret(`HTTP ${res.status}: ${safeErr}`, rawSecret).slice(
+            lastErrorMsg = privateContext ? PRIVATE_UPSTREAM_ERROR : redactWithRawSecret(`HTTP ${res.status}: ${safeErr}`, rawSecret).slice(
               0,
               180,
             );
@@ -2093,7 +2098,7 @@ export async function executeChatCompletions(options: {
               db,
               'error',
               'system',
-              `Upstream HTTP ${res.status} on "${modelFullId}" (${providerId}): ${privateBufferedContext ? privateErrorMessage : safeErr}`,
+              `Upstream HTTP ${res.status} on "${modelFullId}" (${providerId}): ${privateContext ? PRIVATE_UPSTREAM_ERROR : safeErr}`,
               { providerId, modelFullId, keyId: key.id, httpStatus: res.status },
               endSec,
             );
@@ -2118,9 +2123,10 @@ export async function executeChatCompletions(options: {
               NON_RETRYABLE_SSE_CLIENT_STATUSES.has(res.status) &&
               isModalityUnsupportedError(safeErr, rawCode);
             return openAiErrorJson(
-              privateBufferedContext ? privateErrorMessage : safeErr,
+              privateContext ? PRIVATE_UPSTREAM_ERROR : safeErr,
               'invalid_request_error',
-              isModalityErr ? 'modality_not_supported' : 'upstream_error',
+              isModalityErr ? 'modality_not_supported'
+                : privateContext && isUpstreamToolRejection(rawCode) ? 'upstream_tool_rejected' : 'upstream_error',
               res.status,
             );
           }
@@ -2413,7 +2419,7 @@ export async function executeChatCompletions(options: {
               if (err instanceof UpstreamSsrfError) {
                 nonRetryableStreamFailure = {
                   status: 400,
-                  message: redactWithRawSecret(err.message, rawSecret),
+                  message: privateContext ? PRIVATE_UPSTREAM_ERROR : redactWithRawSecret(err.message, rawSecret),
                   rawCode: null,
                   keyId: key.id,
                 };
@@ -2425,7 +2431,7 @@ export async function executeChatCompletions(options: {
               }
               lastStreamOpenStatus = null;
               const msg = err instanceof Error ? err.message : String(err);
-              const safeMsg = redactWithRawSecret(`Network/tunnel error: ${msg}`, rawSecret).slice(
+              const safeMsg = privateContext ? PRIVATE_UPSTREAM_ERROR : redactWithRawSecret(`Network/tunnel error: ${msg}`, rawSecret).slice(
                 0,
                 300,
               );
@@ -2503,7 +2509,7 @@ export async function executeChatCompletions(options: {
               preReadError?.safeMessage ??
               (await extractSafeUpstreamErrorMessage(res, rawSecret)).safeMessage;
             releaseLease();
-            const safeMsg = redactWithRawSecret(`HTTP ${status}: ${safeErr}`, rawSecret).slice(
+            const safeMsg = privateContext ? PRIVATE_UPSTREAM_ERROR : redactWithRawSecret(`HTTP ${status}: ${safeErr}`, rawSecret).slice(
               0,
               180,
             );
@@ -2581,7 +2587,7 @@ export async function executeChatCompletions(options: {
           db,
           'error',
           'system',
-          `Upstream HTTP ${nrf.status} on SSE stream "${modelFullId}" (${providerId}): ${nrf.message}`,
+          `Upstream HTTP ${nrf.status} on SSE stream "${modelFullId}" (${providerId}): ${privateContext ? PRIVATE_UPSTREAM_ERROR : nrf.message}`,
           { providerId, modelFullId, keyId: nrf.keyId, httpStatus: nrf.status },
           failSec,
         );
@@ -2606,9 +2612,10 @@ export async function executeChatCompletions(options: {
           NON_RETRYABLE_SSE_CLIENT_STATUSES.has(nrf.status) &&
           isModalityUnsupportedError(nrf.message, nrf.rawCode);
         return openAiErrorJson(
-          nrf.message,
+          privateContext ? PRIVATE_UPSTREAM_ERROR : nrf.message,
           'invalid_request_error',
-          isModalityErr ? 'modality_not_supported' : 'upstream_error',
+          isModalityErr ? 'modality_not_supported'
+            : privateContext && isUpstreamToolRejection(nrf.rawCode) ? 'upstream_tool_rejected' : 'upstream_error',
           nrf.status,
         );
       }
@@ -2791,13 +2798,27 @@ export async function executeChatCompletions(options: {
                     parsed.error,
                     currentRawSecret,
                   );
-                  if (clientErr) {
-                    nonRetryableClientError = clientErr;
+                  if (privateContext && isUpstreamToolRejection(
+                    (parsed.error as { code?: unknown }).code,
+                  )) {
+                    nonRetryableClientError = {
+                      status: 400,
+                      message: PRIVATE_UPSTREAM_ERROR,
+                      type: 'invalid_request_error',
+                      code: 'upstream_tool_rejected',
+                      modalityUnsupported: false,
+                    };
+                  } else if (clientErr) {
+                    nonRetryableClientError = privateContext ? {
+                      ...clientErr, message: PRIVATE_UPSTREAM_ERROR,
+                      type: 'invalid_request_error',
+                      code: clientErr.modalityUnsupported ? 'modality_not_supported' : 'upstream_error',
+                    } : clientErr;
                   } else {
                     if (isInlineSseRateLimitError(parsed.error)) {
                       streamFailureIsRateLimit = true;
                     }
-                    streamFailureReason = redactWithRawSecret(
+                    streamFailureReason = privateContext ? PRIVATE_UPSTREAM_ERROR : redactWithRawSecret(
                       JSON.stringify(parsed.error),
                       currentRawSecret,
                     ).slice(0, 300);
@@ -3273,6 +3294,15 @@ export async function executeChatCompletions(options: {
                   streamContractError = 'structured_error';
                 }
 
+                if (privateContext) {
+                  const usage = {
+                    prompt_tokens: resolvedFinal.promptTokens,
+                    completion_tokens: resolvedFinal.completionTokens,
+                    reasoning_tokens: resolvedFinal.reasoningTokens,
+                    cached_tokens: resolvedFinal.cachedTokens,
+                  };
+                  safeEnqueue(encoder.encode(`data: ${JSON.stringify({ choices: [], usage })}\n\n`));
+                }
                 safeEnqueue(encoder.encode('data: [DONE]\n\n'));
 
                 safeRecordUsageLog(db, {
@@ -3326,7 +3356,8 @@ export async function executeChatCompletions(options: {
               const isMidStreamContinuation = contentCharsTotal > 0;
 
               let nextConn: ActiveStreamConnection | null = null;
-              if (!clientAborted && !hasPartialToolCalls && !hasReasoningWithoutContent) {
+              if (!clientAborted && !hasPartialToolCalls && !hasReasoningWithoutContent &&
+                  !(privateContext && isMidStreamContinuation)) {
                 let continuationMaxOutput: number | null = effectiveInitialMaxOutput;
                 let canContinueWithinBudget = true;
 
@@ -3490,7 +3521,8 @@ export async function executeChatCompletions(options: {
           } catch (err) {
             // CRIT-02: Never let an unhandled rejection escape this background SSE IIFE in Node 24
             const rawErrMsg = err instanceof Error ? err.message : String(err);
-            const safeErrMsg = redactWithRawSecret(rawErrMsg, lastRawSecret).slice(0, 300);
+            const safeErrMsg = privateContext ? PRIVATE_UPSTREAM_ERROR :
+              redactWithRawSecret(rawErrMsg, lastRawSecret).slice(0, 300);
             safeWriteSystemLog(
               db,
               'error',
@@ -4600,7 +4632,7 @@ export interface ExecuteRoutedChatCompletionsOptions {
   upstreamTls?: UpstreamTlsOptions;
   now: () => number;
   userId: string;
-  privateBufferedContext?: boolean;
+  privateContext?: boolean;
   userRole: 'admin' | 'guest';
   internalApiKeyId?: string | null;
   requestedModel: string;
@@ -4627,7 +4659,7 @@ export async function executeRoutedChatCompletions(
     now,
     userId,
     userRole,
-    privateBufferedContext,
+    privateContext,
     internalApiKeyId = null,
     requestedModel,
     requestBody,
@@ -4773,7 +4805,7 @@ export async function executeRoutedChatCompletions(
           now,
           userId,
           internalApiKeyId,
-          privateBufferedContext,
+          privateContext,
           routeUsage: { routeId, nodeId: node.id, executionId },
           modelFullId: modelRow.full_id,
           modelId: modelRow.model_id,

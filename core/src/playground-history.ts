@@ -55,7 +55,18 @@ export interface NotebookToolActivity {
   complete?: true;
 }
 
+export const MAX_NOTEBOOK_TOOL_CALLS = 8;
+
+export type NotebookTurnReport = { status: 'complete' } | {
+  status: 'incomplete';
+  code: string;
+  confirmed: number;
+  rejected: number;
+  skippedCalls: number;
+};
+
 export interface PlaygroundMessageMetrics {
+  notebookTurn?: NotebookTurnReport;
   notebookToolActivity?: NotebookToolActivity[];
   ttftMs?: number | null;
   tokensPerSec?: number | null;
@@ -616,9 +627,22 @@ function parseMetricsJson(rawJson: string | null): PlaygroundMessageMetrics | nu
         hasAny = true;
       }
     }
+    if (obj.notebookTurn && typeof obj.notebookTurn === 'object') {
+      const report = obj.notebookTurn as NotebookTurnReport;
+      if (report.status === 'complete') out.notebookTurn = { status: 'complete' };
+      if (report.status === 'incomplete' && typeof report.code === 'string' &&
+          SAFE_ERROR_CODE_RE.test(report.code) &&
+          [report.confirmed, report.rejected, report.skippedCalls].every((n) => Number.isSafeInteger(n) && n >= 0)) {
+        out.notebookTurn = {
+          status: 'incomplete', code: report.code, confirmed: report.confirmed,
+          rejected: report.rejected, skippedCalls: report.skippedCalls,
+        };
+      }
+      hasAny ||= Boolean(out.notebookTurn);
+    }
     if (Array.isArray(obj.notebookToolActivity)) {
       const activity: NotebookToolActivity[] = [];
-      for (const event of (obj.notebookToolActivity as unknown[]).slice(0, 6)) {
+      for (const event of (obj.notebookToolActivity as unknown[]).slice(0, MAX_NOTEBOOK_TOOL_CALLS)) {
         if (!event || typeof event !== 'object') continue;
         const { tool, status, complete } = event as Record<string, unknown>;
         if ((tool === 'buscar_notas' || tool === 'leer_bloc' || tool === 'guardar_nota' ||
@@ -929,6 +953,7 @@ export function appendPlaygroundMessages(
   rawBody: Record<string, unknown>,
   nowSec: number = Math.floor(Date.now() / 1000),
   notebookToolActivity?: NotebookToolActivity[],
+  notebookTurn?: NotebookTurnReport,
 ): AppendPlaygroundMessagesResult {
   const existing = db
     .prepare(
@@ -975,6 +1000,7 @@ export function appendPlaygroundMessages(
   if (assistant && notebookToolActivity?.length) {
     assistant.metrics = { ...assistant.metrics, notebookToolActivity };
   }
+  if (assistant && notebookTurn) assistant.metrics = { ...assistant.metrics, notebookTurn };
   const userKey = deriveUserPlaygroundKey(masterKey, userId);
 
   let nextTitle = decryptSecret(existing.encrypted_title, userKey);

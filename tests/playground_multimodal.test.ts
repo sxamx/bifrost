@@ -4,6 +4,8 @@ import { afterEach, describe, it } from 'node:test';
 
 import { createApp } from '../core/src/app.js';
 import { encryptSecret, generateInternalApiKey } from '../core/src/crypto.js';
+import { loadNotebook, saveNotebook } from '../core/src/playground-notebook.js';
+import { createNotebookTurn } from '../core/src/playground-notebook-tools.js';
 import { openDatabase } from '../core/src/db.js';
 import {
   DEFAULT_PLAYGROUND_SYSTEM_PROMPT,
@@ -213,7 +215,7 @@ it('keeps notebook entries encrypted and retrieves them only during a model tool
     assert.equal(requests.length, 0);
     const response = await fix.app.request('/api/playground/chat', {
       method: 'POST', headers, body: JSON.stringify({
-        chatId: chat.id, model: fix.modelFullId, stream: true,
+        chatId: chat.id, model: fix.modelFullId, stream: false,
         messages: [{ role: 'user', content: 'Check my notes.' }],
       }),
     });
@@ -265,6 +267,20 @@ it('keeps notebook entries encrypted and retrieves them only during a model tool
       { tool: 'borrar_nota', status: 'success' },
     ];
     assert.deepEqual((await readAll.json() as typeof answer).notebookToolActivity, expectedReadActivity);
+    const continuation = JSON.parse(requests[4]!) as {
+      messages: Array<{ tool_call_id?: string; content: string }>;
+    };
+    const conflict = continuation.messages.find(({ tool_call_id }) => tool_call_id === 'mutate-1');
+    assert.ok(conflict);
+    assert.deepEqual(JSON.parse(conflict.content), {
+      ok: false,
+      error: 'Notebook note not found.',
+      message: 'Notebook note not found.',
+      code: 'note_not_found',
+      key: 'missing',
+      availableKeys: ['balance', 'project'],
+      keysLimited: false,
+    });
     const reopened = await fix.app.request('/api/playground/chats/' + chat.id, { headers });
     const reopenedHistory = await reopened.json() as { messages: typeof messages };
     assert.deepEqual(reopenedHistory.messages.findLast(({ role }) => role === 'assistant')
@@ -1291,4 +1307,266 @@ describe('Phase 1 Backend (Issue #127) — Playground Multimodal & Modality Erro
       fix.db.close();
     }
   });
+});
+
+function notebookSse(...chunks: Array<Record<string, unknown> | '[DONE]'>): Response {
+  return new Response(chunks.map((chunk) => 'data: ' +
+    (typeof chunk === 'string' ? chunk : JSON.stringify(chunk)) + '\n\n').join(''), {
+    headers: { 'Content-Type': 'text/event-stream' },
+  });
+}
+
+function notebookChunk(delta: Record<string, unknown>, finishReason: string | null = null) {
+  return { choices: [{ index: 0, delta, finish_reason: finishReason }] };
+}
+
+async function createStreamingNotebook(fix: Awaited<ReturnType<typeof setupMultimodalFixture>>) {
+  const headers = { Cookie: fix.adminCookie, 'Content-Type': 'application/json' };
+  const created = await fix.app.request('/api/playground/chats', {
+    method: 'POST', headers, body: '{}',
+  });
+  const { chat: { id } } = await created.json() as { chat: { id: string } };
+  const chatPath = '/api/playground/chats/' + id;
+  const notebookPath = chatPath + '/notebook';
+  const { revision } = await (await fix.app.request(notebookPath, { headers })).json() as { revision: number };
+  const notebook = await fix.app.request(notebookPath, {
+    method: 'PUT', headers,
+    body: JSON.stringify({ revision, notebook: {
+      mode: 'on_demand', allowReadAll: false, contextTokens: 512, entries: [],
+    } }),
+  });
+  assert.equal(notebook.status, 200);
+  return {
+    id,
+    read: () => fix.app.request(notebookPath, { headers }),
+    history: () => fix.app.request(chatPath, { headers }),
+    send: () => fix.app.request('/api/playground/chat', {
+      method: 'POST', headers, body: JSON.stringify({
+        chatId: id, model: fix.modelFullId, stream: true,
+        messages: [{ role: 'user', content: 'Use the notebook.' }],
+      }),
+    }),
+  };
+}
+
+it('returns actionable notebook results without exposing keys after permission revocation', async () => {
+  const fix = await setupMultimodalFixture({ fetchImpl: createOfflineFetch() });
+  try {
+    const { id } = await createStreamingNotebook(fix);
+    const { db, masterKey, adminUserId } = fix;
+    const load = () => loadNotebook(db, masterKey, adminUserId, id);
+    const configure = (settings: Partial<ReturnType<typeof load>['notebook']>) => {
+      const current = load();
+      return saveNotebook(db, masterKey, adminUserId, id, current.revision, { ...current.notebook, ...settings });
+    };
+    configure({ allowReadAll: true, entries: [{ key: 'fixture', value: 'private fixture' }] });
+    const begin = () => createNotebookTurn(db, masterKey, adminUserId, id, load());
+    const turn = begin();
+    const call = (name: string, args: Record<string, unknown>, active = turn) =>
+      JSON.parse(active.execute(name, JSON.stringify(args)));
+    assert.deepEqual(call('guardar_nota', { key: 'fixture', value: 'new' }).availableKeys, ['fixture']);
+    assert.equal(call('editar_nota', { key: 'missing', value: 'new' }).code, 'note_not_found');
+    assert.equal(call('borrar_nota', { key: 'missing' }).code, 'note_not_found');
+    const empty = call('buscar_notas', { query: 'unmatched' });
+    assert.deepEqual(empty, { ok: true, entries: [], nextCursor: null, limited: false,
+      availableKeys: ['fixture'], keysLimited: false });
+    assert.equal(call('guardar_nota', { key: 'blank', value: '' }).code, 'invalid_note');
+    configure({ entries: [{ key: 'fixture', value: 'externally edited' }, { key: 'external', value: 'secret' }] });
+    const change = call('borrar_nota', { key: 'fixture' });
+    assert.equal(change.code, 'notebook_changed');
+    assert.deepEqual(change.changes, { addedKeys: ['external'], updatedKeys: ['fixture'], removedKeys: [] });
+    assert.ok(!JSON.stringify(change).includes('secret'));
+    configure({ allowReadAll: false });
+    const revoked = call('leer_bloc', {});
+    assert.equal(revoked.code, 'notebook_permission_changed');
+    assert.equal(revoked.enabled, false);
+    assert.equal(call('leer_bloc', {}).code, 'notebook_read_all_disabled');
+    assert.equal(call('buscar_notas', { query: 'unmatched' }, begin()).availableKeys, undefined);
+
+    configure({ allowReadAll: true, contextTokens: 64, entries: Array.from({ length: 3 }, (_, index) =>
+      ({ key: 'entry_' + index, value: 'x'.repeat(2048) })) });
+    const limited = begin();
+    assert.equal(call('leer_bloc', {}, limited).code, 'notebook_read_budget_exhausted');
+    const full = call('guardar_nota', { key: 'overflow', value: 'y'.repeat(2048) }, limited);
+    assert.equal(full.code, 'notebook_full');
+    assert.match(full.message, /confirmation/);
+    assert.equal(load().notebook.entries.length, 3);
+  } finally {
+    fix.db.close();
+  }
+});
+
+it('streams notebook text before the provider finishes and keeps fragmented tool calls private', { timeout: 10_000 }, async () => {
+  const requests: Record<string, unknown>[] = [];
+  const enc = new TextEncoder();
+  let finishResponse!: () => void;
+  const gate = new Promise<void>((resolve) => { finishResponse = resolve; });
+  const fix = await setupMultimodalFixture({
+    fetchImpl: createOfflineFetch(async (input, init) => {
+      if (!String(input).endsWith('/chat/completions')) return undefined;
+      requests.push(JSON.parse(String(init?.body)));
+      if (requests.length === 1) {
+        return notebookSse(
+          notebookChunk({ tool_calls: [{ index: 0, id: 'call_', type: 'function',
+            function: { name: 'guardar_', arguments: '{"key":"fixture",' } }] }),
+          notebookChunk({ tool_calls: [{ index: 0, id: 'one',
+            function: { name: 'nota', arguments: '"value":"private fixture"}' } }] }),
+          notebookChunk({}, 'tool_calls'), '[DONE]',
+        );
+      }
+      return new Response(new ReadableStream({
+        async start(controller) {
+          controller.enqueue(enc.encode('data: ' + JSON.stringify(notebookChunk({ content: 'Saved.' })) + '\n\n'));
+          await gate;
+          controller.enqueue(enc.encode('data: ' + JSON.stringify(notebookChunk({}, 'stop')) + '\n\ndata: [DONE]\n\n'));
+          controller.close();
+        },
+      }), { headers: { 'Content-Type': 'text/event-stream' } });
+    }),
+  });
+  try {
+    const notebook = await createStreamingNotebook(fix);
+    const response = await notebook.send();
+    assert.match(response.headers.get('content-type') ?? '', /text\/event-stream/);
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let body = '';
+    while (!body.includes('Saved.')) {
+      const frame = await reader.read();
+      assert.equal(frame.done, false);
+      body += decoder.decode(frame.value);
+    }
+    assert.ok(body.includes('bifrost.playground.notebook'));
+    assert.ok(!body.includes('[DONE]'));
+    assert.ok(!body.includes('private fixture'));
+    assert.ok(!body.includes('call_one'));
+    finishResponse();
+    while (true) {
+      const frame = await reader.read();
+      if (frame.done) break;
+      body += decoder.decode(frame.value);
+    }
+    assert.match(body, /"notebookTurn":\{"status":"complete"\}/);
+    assert.match(body, /data: \[DONE\]/);
+    const usage = fix.db.prepare(
+      'SELECT SUM(prompt_tokens) AS prompts FROM usage_logs WHERE model_full_id = ?',
+    ).get(fix.modelFullId);
+    assert.ok(Number(usage?.prompts) > 0);
+    assert.ok(body.includes('"promptTokens":' + usage?.prompts + ','));
+    assert.ok(requests.every(({ stream }) => stream === true));
+    assert.match(JSON.stringify(requests[1]!.messages), /"tool_call_id":"call_one"/);
+    const { notebook: state } = await (await notebook.read()).json() as {
+      notebook: { entries: unknown[] };
+    };
+    assert.deepEqual(state.entries, [{ key: 'fixture', value: 'private fixture' }]);
+  } finally {
+    finishResponse();
+    await waitForPendingPlaygroundStreamsForTests();
+    fix.db.close();
+  }
+});
+
+it('recovers a private provider tool rejection without replaying a confirmed write', async () => {
+  const requests: Record<string, unknown>[] = [];
+  const privateError = 'Provider echoed a private tool payload';
+  const fix = await setupMultimodalFixture({
+    fetchImpl: createOfflineFetch(async (input, init) => {
+      if (!String(input).endsWith('/chat/completions')) return undefined;
+      requests.push(JSON.parse(String(init?.body)));
+      if (requests.length === 1) {
+        return notebookSse(notebookChunk({ tool_calls: [{
+          index: 0, id: 'first', type: 'function',
+          function: { name: 'guardar_nota', arguments: '{"key":"fixture","value":"saved fixture"}' },
+        }] }, 'tool_calls'), '[DONE]');
+      }
+      if (requests.length === 2) {
+        return notebookSse({ error: { code: 'tool_use_failed', message: privateError } }, '[DONE]');
+      }
+      if (requests.length === 3) {
+        return Response.json({ error: { code: 'tool_use_failed', message: privateError } }, { status: 400 });
+      }
+      return notebookSse(notebookChunk({ content: 'Only one operation was confirmed.' }, 'stop'), '[DONE]');
+    }),
+  });
+  try {
+    const notebook = await createStreamingNotebook(fix);
+    const body = await (await notebook.send()).text();
+    assert.equal(requests.length, 4);
+    assert.ok(requests.slice(0, 3).every(({ tools }) => Array.isArray(tools)));
+    assert.equal(JSON.stringify(requests[1]!.messages), JSON.stringify(requests[2]!.messages));
+    assert.equal(requests[3]!.tools, undefined);
+    assert.ok(!JSON.stringify(requests[3]).includes('saved fixture'));
+    assert.match(body, /"status":"incomplete","code":"upstream_tool_rejected","confirmed":1,"rejected":0/);
+    assert.match(body, /Only one operation was confirmed/);
+    assert.doesNotMatch(body, /Operaciones del bloc confirmadas/);
+    assert.ok(!body.includes(privateError));
+    assert.ok(!JSON.stringify(fix.db.prepare('SELECT * FROM system_logs').all()).includes(privateError));
+    const state = await (await notebook.read()).json() as {
+      notebook: { entries: unknown[] };
+    };
+    assert.deepEqual(state.notebook.entries, [{ key: 'fixture', value: 'saved fixture' }]);
+    const history = await (await notebook.history()).json() as {
+      messages: Array<{ role: string; content: string; metrics?: { notebookToolActivity?: unknown; notebookTurn?: unknown } }>;
+    };
+    const assistant = history.messages.find(({ role }) => role === 'assistant');
+    assert.equal(assistant?.content, 'Only one operation was confirmed.');
+    assert.deepEqual(assistant?.metrics?.notebookTurn, {
+      status: 'incomplete', code: 'upstream_tool_rejected', confirmed: 1, rejected: 0, skippedCalls: 0,
+    });
+    assert.deepEqual(assistant?.metrics?.notebookToolActivity, [{ tool: 'guardar_nota', status: 'success' }]);
+  } finally {
+    await waitForPendingPlaygroundStreamsForTests();
+    fix.db.close();
+  }
+});
+
+it('preserves seven confirmed notebook writes and rejects a subsequent tool batch as a unit', async () => {
+  let calls = 0;
+  const fix = await setupMultimodalFixture({
+    fetchImpl: createOfflineFetch(async (input, init) => {
+      if (!String(input).endsWith('/chat/completions')) return undefined;
+      calls++;
+      const { tools } = JSON.parse(String(init?.body)) as { tools?: unknown[] };
+      const batchSize = calls === 8 ? 2 : 1;
+      if (!tools) return notebookSse(notebookChunk({ content: 'The block was left with seven entries.' }, 'stop'), '[DONE]');
+      return notebookSse(notebookChunk({ tool_calls: Array.from({ length: batchSize }, (_, index) => ({
+        index, id: 'call_' + calls + '_' + index, type: 'function',
+        function: { name: 'guardar_nota', arguments: JSON.stringify({ key: 'fixture_' + calls + '_' + index, value: 'fixture' }) },
+      })) }, 'tool_calls'), '[DONE]');
+    }),
+  });
+  try {
+    const notebook = await createStreamingNotebook(fix);
+    const body = await (await notebook.send()).text();
+    assert.equal(calls, 9);
+    assert.match(body, /"status":"incomplete","code":"tool_limit","confirmed":7,"rejected":0,"skippedCalls":2/);
+    const state = await (await notebook.read()).json() as { notebook: { entries: unknown[] } };
+    assert.equal(state.notebook.entries.length, 7);
+  } finally {
+    await waitForPendingPlaygroundStreamsForTests();
+    fix.db.close();
+  }
+});
+
+it('keeps the HTTP quota error when a notebook stream cannot start', async () => {
+  let calls = 0;
+  const fix = await setupMultimodalFixture({
+    fetchImpl: createOfflineFetch(async (input) => {
+      if (!String(input).endsWith('/chat/completions')) return undefined;
+      calls++;
+      return Response.json({ error: { message: 'Private provider quota detail' } }, {
+        status: 429, headers: { 'Retry-After': '30' },
+      });
+    }),
+  });
+  try {
+    const notebook = await createStreamingNotebook(fix);
+    const response = await notebook.send();
+    assert.equal(response.status, 429);
+    assert.equal(calls, 1);
+    assert.ok(!(await response.text()).includes('Private provider quota detail'));
+  } finally {
+    await waitForPendingPlaygroundStreamsForTests();
+    fix.db.close();
+  }
 });
