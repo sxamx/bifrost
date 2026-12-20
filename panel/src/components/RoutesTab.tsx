@@ -1,3 +1,4 @@
+import { RouteStatistics } from './routes/RouteStatistics';
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { copyTextToClipboard } from '../clipboard';
@@ -201,6 +202,7 @@ function RoutesWorkspace({
   onDirtyChange: (dirty: boolean) => void;
 }) {
   const [routes, setRoutes] = useState(initialRoutes);
+  const [section, setSection] = useState<'flow' | 'stats'>('flow');
   const [draft, setDraft] = useState(initialRoutes[0] ?? EMPTY_ROUTE);
   const [selected, setSelected] = useState(initialRoutes[0]?.entryNodeId ?? '');
   const [pane, setPane] = useState<'node' | 'edge' | 'connect' | 'settings' | 'simulation'>('node');
@@ -246,7 +248,8 @@ function RoutesWorkspace({
   const copyTimeout = useRef<number | null>(null);
   const confirmationRef = useRef<HTMLElement | null>(null);
   const hasDraft = Boolean(draft.id);
-  const isNew = hasDraft && !routes.some((route) => route.id === draft.id);
+  const savedRoute = routes.find((route) => route.id === draft.id);
+  const isNew = hasDraft && !savedRoute;
   const pickerRoutes = isNew ? [...routes, draft] : routes;
   const availableModels = models.filter(selectable);
   const getModel = (id: string) => {
@@ -418,6 +421,7 @@ function RoutesWorkspace({
         entryNodeId: n.id,
         graph: { nodes: [n], edges: [] },
       });
+      setSection('flow');
       setDirty(true);
       setPane('settings');
       revealInspector();
@@ -829,6 +833,7 @@ function RoutesWorkspace({
               <button
                 className="btn btn-secondary btn-sm"
                 onClick={() => {
+                  setSection('flow');
                   setPane('settings');
                   setFormError('');
                   revealInspector();
@@ -843,7 +848,25 @@ function RoutesWorkspace({
               </button>
             </div>
           </section>
-          <div className="rp-workspace">
+          <div className="rs-route-tabs" aria-label="Vista de ruta">
+            <button
+              className={`btn btn-ghost btn-sm ${section === 'flow' ? 'rp-current' : ''}`}
+              aria-pressed={section === 'flow'}
+              onClick={() => setSection('flow')}
+            >
+              Flujo
+            </button>
+            <button
+              className={`btn btn-ghost btn-sm ${section === 'stats' ? 'rp-current' : ''}`}
+              aria-pressed={section === 'stats'}
+              disabled={isNew}
+              onClick={() => setSection('stats')}
+            >
+              Estadísticas
+            </button>
+          </div>
+          {section === 'stats' && savedRoute && <RouteStatistics key={savedRoute.id} route={savedRoute} />}
+          <div className="rp-workspace" style={section === 'stats' && !isNew ? { display: 'none' } : undefined}>
             <section className="card rp-editor">
               <div className="rp-editor-header">
                 <div>
@@ -909,6 +932,7 @@ function RoutesWorkspace({
               {view === 'graph' ? (
                 <div
                   className="rp-canvas"
+                  style={{ '--rp-canvas-height': Math.min(540, canvasH * zoom) + 'px' } as React.CSSProperties}
                   ref={viewport}
                   aria-label="Grafo de rutas condicionales, desplazable horizontalmente"
                 >
@@ -1592,7 +1616,7 @@ function RoutesWorkspace({
               )}
             </aside>
           </div>
-          <div className="rp-bottom-note">
+          <div className="rp-bottom-note" style={section === 'stats' && !isNew ? { display: 'none' } : undefined}>
             <Icon name="link" />
             <span>
               Las peticiones se resuelven en el primer modelo que responde correctamente. Las
