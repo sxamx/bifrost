@@ -1,0 +1,9 @@
+{$BIFROST_CADDY_DOMAIN} {
+	@non_sse {
+		not path /v1/* /api/playground/chat
+	}
+	encode @non_sse zstd gzip
+
+	# Caddy overwrites incoming X-Forwarded-* headers by default.
+	reverse_proxy bifrost:8080
+}

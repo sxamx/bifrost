@@ -1,0 +1,27 @@
+services:
+  bifrost:
+    ports: !reset []
+    environment:
+      BIFROST_TRUST_PROXY: "true"
+      BIFROST_COOKIE_SECURE: "true"
+
+  caddy:
+    image: ${BIFROST_CADDY_IMAGE:-caddy:2-alpine}
+    restart: unless-stopped
+    depends_on:
+      bifrost:
+        condition: service_healthy
+    environment:
+      BIFROST_CADDY_DOMAIN: "${BIFROST_CADDY_DOMAIN:?Set BIFROST_CADDY_DOMAIN to the public hostname}"
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -255,6 +255,22 @@ jobs:
       - name: Construir imagen Docker
         run: docker build --build-arg BIFROST_BUILD_COMMIT="${{ github.sha }}" -t bifrost:smoke .
 
+      - name: Validar el despliegue opcional con Caddy
+        env:
+          BIFROST_CADDY_DOMAIN: bifrost.example.com
+          BIFROST_WATCHTOWER_TOKEN: fixture-ci-value
+        run: |
+          compose=(docker compose -f docker-compose.yml -f docker-compose.caddy.yml)
+          "${compose[@]}" config --format json | python3 -c '
+          import json, sys
+          services = json.load(sys.stdin)["services"]
+          assert not services["bifrost"].get("ports")
+          assert services["bifrost"]["environment"]["BIFROST_TRUST_PROXY"] == "true"
+          assert services["bifrost"]["environment"]["BIFROST_COOKIE_SECURE"] == "true"
+          assert {int(port["target"]) for port in services["caddy"]["ports"]} == {80, 443}
+          '
+          "${compose[@]}" run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile
+
       - name: Ejecutar smoke test del contenedor
         run: |
           set -euo pipefail
