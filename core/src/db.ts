@@ -449,10 +449,16 @@ function ensureInternalApiKeysColumns(db: DatabaseSync): void {
   }
 }
 
-function ensurePlaygroundContextSummaryColumn(db: DatabaseSync): void {
+function ensurePlaygroundChatMetadataColumns(db: DatabaseSync): void {
   const columns = db.prepare('PRAGMA table_info(playground_chats)').all();
   if (!columns.some((column) => column.name === 'encrypted_context_summary')) {
     db.exec('ALTER TABLE playground_chats ADD COLUMN encrypted_context_summary BLOB');
+  }
+  if (!columns.some((column) => column.name === 'encrypted_notebook')) {
+    db.exec('ALTER TABLE playground_chats ADD COLUMN encrypted_notebook BLOB');
+  }
+  if (!columns.some((column) => column.name === 'notebook_revision')) {
+    db.exec('ALTER TABLE playground_chats ADD COLUMN notebook_revision INTEGER NOT NULL DEFAULT 0');
   }
   if (!columns.some((column) => column.name === 'context_omitted_messages')) {
     db.exec('ALTER TABLE playground_chats ADD COLUMN context_omitted_messages INTEGER NOT NULL DEFAULT 0');
@@ -564,7 +570,7 @@ export function initDatabase(db: DatabaseSync): DatabaseSync {
   ensureModelsColumns(db);
   ensureInternalApiKeysColumns(db);
   ensureUsageLogsColumns(db);
-  ensurePlaygroundContextSummaryColumn(db);
+  ensurePlaygroundChatMetadataColumns(db);
   ensurePlaygroundChatsColumns(db);
   ensurePlaygroundMessagesColumns(db);
   return db;

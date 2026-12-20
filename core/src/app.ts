@@ -1,3 +1,4 @@
+import { loadNotebook, NotebookError, saveNotebook } from './playground-notebook.js';
 import { getRetentionPolicy, parseRetentionPolicy, previewRetention, setRetentionPolicy } from './retention.js';
 import { getContextSummary } from './playground-context-summary.js';
 import { randomUUID } from 'node:crypto';
@@ -91,6 +92,7 @@ import { handlePlaygroundChat } from './playground.js';
 import {
   PlaygroundHistoryError,
   appendPlaygroundMessages,
+  assertPlaygroundChatOwned,
   clearPlaygroundChats,
   createPlaygroundChat,
   deletePlaygroundChat,
@@ -4943,6 +4945,33 @@ export function createApp(options: CreateAppOptions): Hono<AppEnv> {
         return c.json({ error: err.message }, err.status);
       }
       throw err;
+    }
+  });
+
+  app.on(['GET', 'PUT'], '/api/playground/chats/:id/notebook', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const user = c.get('user');
+    const chatId = c.req.param('id');
+    try {
+      if (c.req.method === 'GET') {
+        return c.json(loadNotebook(db, masterKey, user.id, chatId));
+      }
+      assertPlaygroundChatOwned(db, user.id, chatId);
+      let body: unknown;
+      try {
+        body = await c.req.json();
+      } catch {
+        return c.json({ error: 'Invalid JSON request body.' }, 400);
+      }
+      const { revision, notebook } = body && typeof body === 'object'
+        ? body as Record<string, unknown> : {};
+      if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) {
+        return c.json({ error: 'Expected a notebook revision.' }, 400);
+      }
+      return c.json(saveNotebook(db, masterKey, user.id, chatId, revision, notebook));
+    } catch (err) {
+      if (err instanceof PlaygroundHistoryError || err instanceof NotebookError) return c.json({ error: err.message }, err.status);
+      return c.json({ error: 'Notebook unavailable.' }, 500);
     }
   });
 

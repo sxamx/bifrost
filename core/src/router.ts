@@ -1571,6 +1571,7 @@ export async function executeChatCompletions(options: {
   userId: string;
   internalApiKeyId?: string | null;
   routeUsage?: RouteUsageOrigin;
+  privateBufferedContext?: boolean;
   modelFullId: string;
   modelId: string;
   providerRow: Record<string, unknown>;
@@ -1592,6 +1593,7 @@ export async function executeChatCompletions(options: {
     userId,
     internalApiKeyId = null,
     routeUsage,
+    privateBufferedContext = false,
     modelFullId,
     modelId,
     providerRow,
@@ -1637,7 +1639,7 @@ export async function executeChatCompletions(options: {
     );
   }
 
-  const isStream = requestBody.stream === true;
+  const isStream = !privateBufferedContext && requestBody.stream === true;
   const sanitizedBody = filterChatCompletionsBody(requestBody, isStream);
   const originalMessages = Array.isArray(sanitizedBody.messages)
     ? (sanitizedBody.messages as Array<Record<string, unknown>>)
@@ -1947,6 +1949,7 @@ export async function executeChatCompletions(options: {
     // Mode 1: Non-Streaming (stream: false) with HU-09 Failover + Exit Node Tunnel
     // =========================================================================
     if (!isStream) {
+      const privateErrorMessage = 'Upstream provider request failed.';
       const triedKeyIds = new Set<string>();
       let lastStatus: number | null = null;
       let lastErrorMsg = 'Upstream provider request failed.';
@@ -1984,7 +1987,7 @@ export async function executeChatCompletions(options: {
           } catch (err) {
             if (err instanceof UpstreamSsrfError) {
               return openAiErrorJson(
-                redactWithRawSecret(err.message, rawSecret),
+                privateBufferedContext ? privateErrorMessage : redactWithRawSecret(err.message, rawSecret),
                 'invalid_request_error',
                 'ssrf_blocked',
                 400,
@@ -2001,7 +2004,7 @@ export async function executeChatCompletions(options: {
             const msg = err instanceof Error ? err.message : String(err);
             lastStatus = null;
             lastWasNetwork = true;
-            lastErrorMsg = redactWithRawSecret(`Network/tunnel error: ${msg}`, rawSecret).slice(
+            lastErrorMsg = privateBufferedContext ? privateErrorMessage : redactWithRawSecret(`Network/tunnel error: ${msg}`, rawSecret).slice(
               0,
               300,
             );
@@ -2042,7 +2045,7 @@ export async function executeChatCompletions(options: {
             lastStatus = res.status;
             lastWasNetwork = false;
             const { safeMessage: safeErr } = await extractSafeUpstreamErrorMessage(res, rawSecret);
-            lastErrorMsg = redactWithRawSecret(`HTTP ${res.status}: ${safeErr}`, rawSecret).slice(
+            lastErrorMsg = privateBufferedContext ? privateErrorMessage : redactWithRawSecret(`HTTP ${res.status}: ${safeErr}`, rawSecret).slice(
               0,
               180,
             );
@@ -2090,7 +2093,7 @@ export async function executeChatCompletions(options: {
               db,
               'error',
               'system',
-              `Upstream HTTP ${res.status} on "${modelFullId}" (${providerId}): ${safeErr}`,
+              `Upstream HTTP ${res.status} on "${modelFullId}" (${providerId}): ${privateBufferedContext ? privateErrorMessage : safeErr}`,
               { providerId, modelFullId, keyId: key.id, httpStatus: res.status },
               endSec,
             );
@@ -2115,7 +2118,7 @@ export async function executeChatCompletions(options: {
               NON_RETRYABLE_SSE_CLIENT_STATUSES.has(res.status) &&
               isModalityUnsupportedError(safeErr, rawCode);
             return openAiErrorJson(
-              safeErr,
+              privateBufferedContext ? privateErrorMessage : safeErr,
               'invalid_request_error',
               isModalityErr ? 'modality_not_supported' : 'upstream_error',
               res.status,
@@ -4597,6 +4600,7 @@ export interface ExecuteRoutedChatCompletionsOptions {
   upstreamTls?: UpstreamTlsOptions;
   now: () => number;
   userId: string;
+  privateBufferedContext?: boolean;
   userRole: 'admin' | 'guest';
   internalApiKeyId?: string | null;
   requestedModel: string;
@@ -4623,6 +4627,7 @@ export async function executeRoutedChatCompletions(
     now,
     userId,
     userRole,
+    privateBufferedContext,
     internalApiKeyId = null,
     requestedModel,
     requestBody,
@@ -4768,6 +4773,7 @@ export async function executeRoutedChatCompletions(
           now,
           userId,
           internalApiKeyId,
+          privateBufferedContext,
           routeUsage: { routeId, nodeId: node.id, executionId },
           modelFullId: modelRow.full_id,
           modelId: modelRow.model_id,

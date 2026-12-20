@@ -135,6 +135,107 @@ afterEach(() => {
   resetInFlightQuotaReservationsForTests();
 });
 
+it('keeps notebook entries encrypted and retrieves them only during a model tool call', async () => {
+  const requests: string[] = [];
+  const value = 'Private notebook fixture';
+  const fix = await setupMultimodalFixture({
+    fetchImpl: createOfflineFetch(async (input, init) => {
+      if (!String(input).endsWith('/chat/completions')) return undefined;
+      requests.push(String(init?.body));
+      const message = requests.length === 1
+        ? { role: 'assistant', content: null, tool_calls: [{
+            id: 'lookup-1', type: 'function',
+            function: { name: 'buscar_notas', arguments: '{"query":"balance"}' },
+          }, {
+            id: 'save-1', type: 'function',
+            function: { name: 'guardar_nota', arguments: '{"key":"project","value":"new fixture note"}' },
+          }] }
+        : { role: 'assistant', content: 'Found the requested note.' };
+      return Response.json({
+        choices: [{ message, finish_reason: requests.length === 1 ? 'tool_calls' : 'stop' }],
+        usage: { prompt_tokens: 20, completion_tokens: 5 },
+      });
+    }),
+  });
+  try {
+    const headers = { Cookie: fix.adminCookie, 'Content-Type': 'application/json' };
+    const created = await fix.app.request('/api/playground/chats', {
+      method: 'POST', headers, body: '{}',
+    });
+    assert.equal(created.status, 201);
+    const { chat } = await created.json() as { chat: { id: string } };
+    const path = '/api/playground/chats/' + chat.id + '/notebook';
+    const initialResponse = await fix.app.request(path, { headers });
+    assert.equal(initialResponse.headers.get('Cache-Control'), 'no-store');
+    const initial = await initialResponse.json() as {
+      revision: number; notebook: { mode: string };
+    };
+    assert.equal(initial.notebook.mode, 'off');
+    const update = {
+      method: 'PUT', headers, body: JSON.stringify({
+        revision: initial.revision,
+        notebook: { mode: 'on_demand', contextTokens: 512, allowReadAll: false,
+          entries: [{ key: 'balance', value }] },
+      }),
+    };
+    const saved = await fix.app.request(path, update);
+    assert.equal(saved.status, 200);
+    assert.equal(saved.headers.get('Cache-Control'), 'no-store');
+    assert.equal((await fix.app.request(path, update)).status, 409);
+    const row = fix.db.prepare('SELECT encrypted_notebook FROM playground_chats WHERE id = ?').get(chat.id);
+    assert.ok(row?.encrypted_notebook instanceof Uint8Array);
+    assert.ok(!Buffer.from(row.encrypted_notebook).includes(value));
+    fix.db.prepare('UPDATE models SET context_length = 4096 WHERE full_id = ?').run(fix.modelFullId);
+    const preview = await fix.app.request('/api/playground/chat', {
+      method: 'POST', headers, body: JSON.stringify({
+        chatId: chat.id, model: fix.modelFullId,
+        context: { action: 'preview' },
+        messages: [{ role: 'user', content: 'Check my notes.' }],
+      }),
+    });
+    assert.equal(preview.status, 200);
+    const previewBody = await preview.json() as { context: { extraTokens: number } };
+    assert.ok(previewBody.context.extraTokens > 100);
+    assert.equal(requests.length, 0);
+    const response = await fix.app.request('/api/playground/chat', {
+      method: 'POST', headers, body: JSON.stringify({
+        chatId: chat.id, model: fix.modelFullId, stream: true,
+        messages: [{ role: 'user', content: 'Check my notes.' }],
+      }),
+    });
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.match(await response.text(), /Found the requested note/);
+    assert.equal(requests.length, 2);
+    assert.match(requests[0]!, /buscar_notas/);
+    assert.ok(!requests[0]!.includes(value));
+    assert.ok(!requests[0]!.includes('leer_bloc'));
+    assert.ok(requests[1]!.includes(value));
+    const history = await fix.app.request('/api/playground/chats/' + chat.id, { headers });
+    assert.ok(!(await history.text()).includes(value));
+    const stored = await (await fix.app.request(path, { headers })).json() as {
+      revision: number;
+      notebook: { mode: string; entries: Array<{ key: string; value: string }> };
+    };
+    assert.deepEqual(stored.notebook.entries.find(({ key }) => key === 'project'),
+      { key: 'project', value: 'new fixture note' });
+    assert.equal((await fix.app.request(path, {
+      method: 'PUT', headers,
+      body: JSON.stringify({ revision: stored.revision, notebook: { ...stored.notebook, mode: 'always' } }),
+    })).status, 200);
+    const alwaysResponse = await fix.app.request('/api/playground/chat', {
+      method: 'POST', headers, body: JSON.stringify({
+        chatId: chat.id, model: fix.modelFullId, stream: false,
+        messages: [{ role: 'user', content: 'Continue.' }],
+      }),
+    });
+    assert.equal(alwaysResponse.status, 200, await alwaysResponse.text());
+    assert.equal(requests.length, 3);
+    assert.ok(requests[2]!.includes(value));
+  } finally {
+    fix.db.close();
+  }
+});
+
 describe('Phase 1 Backend (Issue #127) — Playground Multimodal & Modality Errors', () => {
   it('compacts explicitly, persists an encrypted summary and reuses it on a later send', async () => {
     const requests: Array<Array<{ role: string; content: string }>> = [];
