@@ -181,12 +181,21 @@ export type PlaygroundMessageContentPart =
   | { type: 'image_url'; image_url: { url: string; detail?: 'auto' | 'low' | 'high' } };
 
 export interface NotebookToolActivity {
-  tool: 'buscar_notas' | 'leer_bloc' | 'guardar_nota';
+  tool: 'buscar_notas' | 'leer_bloc' | 'guardar_nota' | 'editar_nota' | 'borrar_nota';
   status: 'success' | 'error';
   complete?: true;
 }
+export type NotebookTurn =
+  | { status: 'complete' }
+  | { status: 'incomplete'; code: string; confirmed: number; rejected: number; skippedCalls: number };
+
+export type NotebookStreamEvent =
+  | { activity: NotebookToolActivity }
+  | { phase: 'retrying' | 'closing'; code: string };
+
 export interface PlaygroundChatTurn {
   notebookToolActivity?: NotebookToolActivity[];
+  notebookTurn?: NotebookTurn;
   id: string;
   role: 'user' | 'assistant';
   content: string;
@@ -235,6 +244,7 @@ export interface PlaygroundChatRequest {
 
 export interface PlaygroundChatResponse {
   notebookToolActivity?: NotebookToolActivity[];
+  notebookTurn?: NotebookTurn;
   content: string;
   reasoningContent?: string;
   model?: string;
@@ -262,6 +272,7 @@ export interface PlaygroundChatSettings {
 
 export interface PlaygroundMessageMetrics {
   notebookToolActivity?: NotebookToolActivity[];
+  notebookTurn?: NotebookTurn;
   ttftMs?: number | null;
   tokensPerSec?: number | null;
   promptTokens?: number | null;

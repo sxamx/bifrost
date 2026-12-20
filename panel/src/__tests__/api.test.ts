@@ -64,6 +64,65 @@ describe('panel/src/api.ts', () => {
     const history = await api.getPlaygroundChat('chat-1');
     expect(history.messages[0]?.metrics?.notebookToolActivity).toEqual(expected);
   });
+  it('normalizes editing, deletion and incomplete turn metadata from JSON and history', async () => {
+    const activity = [
+      { tool: 'editar_nota', status: 'success', key: 'private' },
+      { tool: 'borrar_nota', status: 'error', value: 'private' },
+      ...Array.from({ length: 6 }, () => ({ tool: 'buscar_notas', status: 'success' })),
+      { tool: 'leer_bloc', status: 'success' },
+    ];
+    const report = { status: 'incomplete', code: 'notebook_changed', confirmed: 7, rejected: 1, skippedCalls: 2 };
+    const expected = activity.slice(0, 8).map(({ tool, status }) => ({ tool, status }));
+    fetchMock.mockResolvedValueOnce(jsonResponse({
+      content: 'Respuesta parcial', notebookToolActivity: activity, notebookTurn: { ...report, private: 'note' },
+    }));
+    const response = await api.streamPlaygroundChat({ model: 'demo/model', messages: [{ role: 'user', content: 'Hola' }] });
+    expect(response.notebookToolActivity).toEqual(expected);
+    expect(response.notebookTurn).toEqual(report);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({
+      chat: { id: 'chat-1', title: 'Chat' },
+      messages: [
+        { id: 'm1', role: 'assistant', content: 'Parcial', metrics: { notebookToolActivity: activity, notebookTurn: report } },
+        { id: 'm2', role: 'assistant', content: 'Completa', metrics: { notebookTurn: { status: 'complete' } } },
+        { id: 'm3', role: 'assistant', content: 'Inválida', metrics: { notebookTurn: { ...report, confirmed: -1 } } },
+      ],
+    }));
+    const history = await api.getPlaygroundChat('chat-1');
+    expect(history.messages[0]?.metrics?.notebookToolActivity).toEqual(expected);
+    expect(history.messages[0]?.metrics?.notebookTurn).toEqual(report);
+    expect(history.messages[1]?.metrics?.notebookTurn).toEqual({ status: 'complete' });
+    expect(history.messages[2]?.metrics?.notebookTurn).toBeUndefined();
+  });
+
+  it('emits notebook activity and recovery phases and reconciles the final SSE summary', async () => {
+    const activity = { tool: 'editar_nota', status: 'success' };
+    const report = { status: 'incomplete', code: 'upstream_stream_error', confirmed: 1, rejected: 0, skippedCalls: 1 };
+    const frames = [
+      { object: 'bifrost.playground.notebook', activity: { ...activity, key: 'private' } },
+      { object: 'bifrost.playground.notebook', phase: 'retrying', code: 'upstream_stream_error' },
+      { object: 'bifrost.playground.notebook', activity: { tool: 'borrar_nota', status: 'success' } },
+      { object: 'bifrost.playground.notebook', phase: 'closing', code: 'upstream_stream_error' },
+      { choices: [{ delta: { content: 'Parcial', reasoning_content: 'Pensando' } }] },
+      { object: 'bifrost.playground.metrics', notebookToolActivity: [activity], notebookTurn: report, ttftMs: 123, tokensPerSec: 25 },
+    ].map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join('') + 'data: [DONE]\n\n';
+    fetchMock.mockResolvedValueOnce(sseResponse([frames.slice(0, 75), frames.slice(75)]));
+    const onNotebook = vi.fn();
+    const onDelta = vi.fn();
+    const result = await api.streamPlaygroundChat(
+      { model: 'demo/model', messages: [{ role: 'user', content: 'Hola' }] }, onDelta, { onNotebook },
+    );
+    expect(onNotebook.mock.calls.map(([event]) => event)).toEqual([
+      { activity }, { phase: 'retrying', code: 'upstream_stream_error' },
+      { activity: { tool: 'borrar_nota', status: 'success' } },
+      { phase: 'closing', code: 'upstream_stream_error' },
+    ]);
+    expect(onDelta).toHaveBeenLastCalledWith('Parcial', 'Pensando');
+    expect(result.notebookToolActivity).toEqual([activity]);
+    expect(result.notebookTurn).toEqual(report);
+    expect(result.ttftMs).toBe(123);
+    expect(result.tokensPerSec).toBe(25);
+  });
   describe('Playground SSE streaming parser (sendPlaygroundChat / streamPlaygroundChat)', () => {
     it('parses split SSE chunks, reasoning_content, bifrost.playground.metrics frame, and [DONE]', async () => {
       const frame1 =

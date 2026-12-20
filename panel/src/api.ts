@@ -52,6 +52,8 @@ import type {
   PlaygroundChatRequest,
   PlaygroundChatResponse,
   NotebookToolActivity,
+  NotebookTurn,
+  NotebookStreamEvent,
   PlaygroundChatSettings,
   PlaygroundChatSummary,
   PlaygroundImageAttachment,
@@ -1348,7 +1350,7 @@ export const api = {
   streamPlaygroundChat(
     input: PlaygroundChatRequest,
     onDelta?: (partialText: string, partialReasoning?: string) => void,
-    options?: { signal?: AbortSignal; onContext?: (context: PlaygroundContextResult) => void }
+    options?: { signal?: AbortSignal; onContext?: (context: PlaygroundContextResult) => void; onNotebook?: (event: NotebookStreamEvent) => void }
   ): Promise<PlaygroundChatResponse> {
     return this.sendPlaygroundChat(
       { ...input, stream: input.stream ?? true },
@@ -1360,7 +1362,7 @@ export const api = {
   async sendPlaygroundChat(
     input: PlaygroundChatRequest,
     onDelta?: (partialText: string, partialReasoning?: string) => void,
-    options?: { signal?: AbortSignal; onContext?: (context: PlaygroundContextResult) => void }
+    options?: { signal?: AbortSignal; onContext?: (context: PlaygroundContextResult) => void; onNotebook?: (event: NotebookStreamEvent) => void }
   ): Promise<PlaygroundChatResponse> {
     const startedMs = performance.now();
     let firstTokenMs: number | null = null;
@@ -1467,6 +1469,8 @@ export const api = {
       let promptTokens = 0;
       let completionTokens = 0;
       let reasoningTokens = 0;
+      let notebookActivity: NotebookToolActivity[] = [];
+      let notebookTurn: NotebookTurn | undefined;
       let streamError: {
         message: string;
         status: number;
@@ -1482,6 +1486,22 @@ export const api = {
 
         try {
           const evt = JSON.parse(dataStr) as Record<string, unknown>;
+          if (evt.object === 'bifrost.playground.notebook') {
+            const activity = normalizeNotebookToolActivity([evt.activity])?.[0];
+            if (activity && notebookActivity.length < 8) {
+              notebookActivity.push(activity);
+              options?.onNotebook?.({ activity });
+            } else if ((evt.phase === 'retrying' || evt.phase === 'closing') && typeof evt.code === 'string') {
+              options?.onNotebook?.({ phase: evt.phase, code: normalizeNotebookCode(evt.code) });
+            }
+            return;
+          }
+          if (evt.object === 'bifrost.playground.metrics') {
+            if (Array.isArray(evt.notebookToolActivity)) {
+              notebookActivity = normalizeNotebookToolActivity(evt.notebookToolActivity) ?? [];
+            }
+            notebookTurn = normalizeNotebookTurn(evt.notebookTurn);
+          }
           if (evt.error && typeof evt.error === 'object' && !Array.isArray(evt.error)) {
             const errObj = asRecord(evt.error);
             const errMsg =
@@ -1608,6 +1628,8 @@ export const api = {
       return {
         content: contentAcc,
         reasoningContent: reasoningAcc || undefined,
+        notebookToolActivity: notebookActivity.length ? notebookActivity : undefined,
+        notebookTurn,
         model: input.model,
         ttftMs: serverTtft ?? firstTokenMs,
         tokensPerSec: serverTps ?? Number((estimatedTokens / elapsedSec).toFixed(1)),
@@ -1658,6 +1680,7 @@ export const api = {
       reasoningContent,
       model: typeof r.model === 'string' ? r.model : input.model,
       notebookToolActivity: normalizeNotebookToolActivity(r.notebookToolActivity),
+      notebookTurn: normalizeNotebookTurn(r.notebookTurn),
       ttftMs:
         typeof rawTtft === 'number' && Number.isFinite(rawTtft) ? rawTtft : elapsedMs,
       tokensPerSec:
@@ -3399,14 +3422,35 @@ function normalizePlaygroundChatSummary(raw: unknown): PlaygroundChatSummary {
 function normalizeNotebookToolActivity(raw: unknown): NotebookToolActivity[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const events: NotebookToolActivity[] = [];
-  for (const item of raw.slice(0, 6)) {
+  for (const item of raw.slice(0, 8)) {
     const event = asRecord(item);
-    if (event.tool !== 'buscar_notas' && event.tool !== 'leer_bloc' && event.tool !== 'guardar_nota') continue;
+    if (event.tool !== 'buscar_notas' && event.tool !== 'leer_bloc' && event.tool !== 'guardar_nota' && event.tool !== 'editar_nota' && event.tool !== 'borrar_nota') continue;
     if (event.status !== 'success' && event.status !== 'error') continue;
     events.push({tool: event.tool, status: event.status,
       ...(event.tool === 'leer_bloc' && event.status === 'success' && event.complete === true ? {complete: true as const} : {})});
   }
   return events.length ? events : undefined;
+}
+
+const notebookCodes = new Set([
+  'tool_limit', 'invalid_tool_call', 'upstream_tool_rejected', 'upstream_stream_error',
+  'output_limit', 'no_visible_text', 'notebook_context_limit', 'notebook_timeout',
+  'upstream_rate_limited', 'upstream_error', 'notebook_permission_changed', 'notebook_changed',
+]);
+
+function normalizeNotebookCode(code: string): string {
+  return notebookCodes.has(code) ? code : 'unknown';
+}
+
+function normalizeNotebookTurn(raw: unknown): NotebookTurn | undefined {
+  const turn = asRecord(raw);
+  if (turn.status === 'complete') return { status: 'complete' };
+  if (turn.status !== 'incomplete' || typeof turn.code !== 'string') return undefined;
+  const { confirmed, rejected, skippedCalls } = turn;
+  if (typeof confirmed !== 'number' || !Number.isSafeInteger(confirmed) || confirmed < 0 ||
+      typeof rejected !== 'number' || !Number.isSafeInteger(rejected) || rejected < 0 ||
+      typeof skippedCalls !== 'number' || !Number.isSafeInteger(skippedCalls) || skippedCalls < 0) return undefined;
+  return { status: 'incomplete', code: normalizeNotebookCode(turn.code), confirmed, rejected, skippedCalls };
 }
 
 function normalizePlaygroundMessageMetrics(raw: unknown): PlaygroundMessageMetrics | null {
@@ -3415,7 +3459,9 @@ function normalizePlaygroundMessageMetrics(raw: unknown): PlaygroundMessageMetri
   const out: PlaygroundMessageMetrics = {};
   const notebookToolActivity = normalizeNotebookToolActivity(r.notebookToolActivity);
   if (notebookToolActivity) out.notebookToolActivity = notebookToolActivity;
-  let hasAny = Boolean(notebookToolActivity);
+  const notebookTurn = normalizeNotebookTurn(r.notebookTurn);
+  if (notebookTurn) out.notebookTurn = notebookTurn;
+  let hasAny = Boolean(notebookToolActivity || notebookTurn);
   if ('ttftMs' in r) {
     out.ttftMs = asNullableNum(r.ttftMs);
     hasAny = true;

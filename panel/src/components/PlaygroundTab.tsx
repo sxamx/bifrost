@@ -4,6 +4,8 @@ import { NotebookPreview } from './NotebookPreview';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError, DEFAULT_PLAYGROUND_SYSTEM_PROMPT } from '../api';
 import type {
+  NotebookToolActivity,
+  NotebookStreamEvent,
   PlaygroundChatMessage,
   PlaygroundChatRequest,
   PlaygroundChatSettings,
@@ -193,6 +195,7 @@ function mapStoredMessageToTurn(msg: PlaygroundChatMessage): DisplayChatTurn {
       Array.isArray(msg.attachments) && msg.attachments.length > 0 ? msg.attachments : undefined,
     model: msg.modelFullId ?? undefined,
     notebookToolActivity: m?.notebookToolActivity,
+    notebookTurn: m?.notebookTurn,
     ttftMs: m?.ttftMs ?? null,
     tokensPerSec: m?.tokensPerSec ?? null,
     usage: hasUsage
@@ -313,6 +316,8 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   const [lightboxImage, setLightboxImage] = useState<PlaygroundImageAttachment | null>(null);
   const [streamingContent, setStreamingContent] = useState<string | null>(null);
   const [streamingReasoning, setStreamingReasoning] = useState('');
+  const [liveNotebookEvents, setLiveNotebookEvents] = useState<NotebookToolActivity[]>([]);
+  const [notebookPhase, setNotebookPhase] = useState<Extract<NotebookStreamEvent, { phase: string }> | null>(null);
   const [sending, setSending] = useState(false);
   const [chatError, setChatError] = useState<PlaygroundErrorState | null>(null);
 
@@ -369,6 +374,8 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
     if (resetState) {
       setStreamingContent(null);
       setStreamingReasoning('');
+      setLiveNotebookEvents([]);
+      setNotebookPhase(null);
     }
   }, []);
 
@@ -723,7 +730,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
     if (scrollBoxRef.current && isNearBottomRef.current) {
       scrollBoxRef.current.scrollTop = scrollBoxRef.current.scrollHeight;
     }
-  }, [turns, streamingContent, streamingReasoning, activeChatInProgress]);
+  }, [turns, streamingContent, streamingReasoning, activeChatInProgress, liveNotebookEvents, notebookPhase]);
 
   const currentModelObj = models.find((m) => m.fullId === selectedModel) ?? null;
   const disabledModelObj = !currentModelObj && selectedModel ? disabledModelsMap[selectedModel] ?? null : null;
@@ -1278,6 +1285,8 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
     setPendingAttachments([]);
     setSending(true);
     setStreamingReasoning('');
+    setLiveNotebookEvents([]);
+    setNotebookPhase(null);
     setStreamingContent('');
 
     const apiMessages = contextMessages(nextHistory);
@@ -1329,7 +1338,15 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
         (partial, partialReasoning) => {
           pushStreamBuffer(reqId, partial, partialReasoning ?? '');
         },
-        { signal: controller.signal, onContext: (result) => {
+        { signal: controller.signal, onNotebook: (event) => {
+          if (!isMountedRef.current || reqId !== reqIdRef.current || activeChatIdRef.current !== targetChatId) return;
+          if ('activity' in event) {
+            setLiveNotebookEvents(previous => [...previous, event.activity]);
+            setNotebookPhase(null);
+          } else {
+            setNotebookPhase(event);
+          }
+        }, onContext: (result) => {
           if (reqId !== reqIdRef.current || activeChatIdRef.current !== targetChatId) return;
           setContextOmitted(result.omittedMessages);
           setPendingTrim(null);
@@ -1355,6 +1372,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
           reasoningContent: response.reasoningContent,
           model: response.model ?? selectedModel,
           notebookToolActivity: response.notebookToolActivity,
+          notebookTurn: response.notebookTurn,
           ttftMs: response.ttftMs,
           tokensPerSec: response.tokensPerSec,
           usage: response.usage,
@@ -2199,7 +2217,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
                         contextIndex < (contextSummary?.coveredMessages ?? 0) + contextOmitted ? (
                       <span className="meta-tag">Omitido del contexto</span>
                     ) : null}
-                    {turn.role === 'assistant' && <NotebookActivity events={turn.notebookToolActivity} /> }
+                    {turn.role === 'assistant' && <NotebookActivity events={turn.notebookToolActivity} report={turn.notebookTurn} /> }
                     {turn.reasoningContent ? (
                       <details
                         style={{
@@ -2301,6 +2319,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
 
                 {streamingContent !== null ? (
                   <div className="chat-bubble assistant">
+                    <NotebookActivity events={liveNotebookEvents} phase={notebookPhase} live />
                     {streamingReasoning ? (
                       <details
                         open
