@@ -42,6 +42,28 @@ describe('panel/src/api.ts', () => {
     vi.unstubAllGlobals();
   });
 
+  it('preserves only supported notebook activity from JSON responses and stored history', async () => {
+    const activity = [
+      { tool: 'buscar_notas', status: 'success', query: 'private' },
+      { tool: 'leer_bloc', status: 'success', complete: true },
+      { tool: 'guardar_nota', status: 'error', complete: true },
+      { tool: 'unknown', status: 'success' },
+    ];
+    const expected = [
+      { tool: 'buscar_notas', status: 'success' },
+      { tool: 'leer_bloc', status: 'success', complete: true },
+      { tool: 'guardar_nota', status: 'error' },
+    ];
+    fetchMock.mockResolvedValueOnce(jsonResponse({ content: 'Respuesta', notebookToolActivity: activity }));
+    const response = await api.streamPlaygroundChat({ model: 'demo/model', messages: [{ role: 'user', content: 'Hola' }] });
+    expect(response.notebookToolActivity).toEqual(expected);
+    fetchMock.mockResolvedValueOnce(jsonResponse({
+      chat: { id: 'chat-1', title: 'Chat' },
+      messages: [{ id: 'message-1', chatId: 'chat-1', role: 'assistant', content: 'Respuesta', metrics: { notebookToolActivity: activity } }],
+    }));
+    const history = await api.getPlaygroundChat('chat-1');
+    expect(history.messages[0]?.metrics?.notebookToolActivity).toEqual(expected);
+  });
   describe('Playground SSE streaming parser (sendPlaygroundChat / streamPlaygroundChat)', () => {
     it('parses split SSE chunks, reasoning_content, bifrost.playground.metrics frame, and [DONE]', async () => {
       const frame1 =
