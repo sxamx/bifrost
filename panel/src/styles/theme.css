@@ -5530,3 +5530,10 @@ select.input {
 @media(max-width:600px){.preview-retention-row select{width:116px!important;padding-right:24px!important;padding-left:10px!important;text-overflow:clip}.preview-retention-row>div{flex:1}}
 .preview-header-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-left:auto}
 @media(max-width:600px){.preview-header-actions{margin-left:0;justify-content:flex-start;gap:8px}}
+
+.pg-notebook-feedback{display:grid;gap:7px;max-width:100%;align-self:flex-start}
+.pg-notebook-phase{display:flex;align-items:center;gap:7px;color:var(--sub);font-size:.76rem;min-height:24px}
+.pg-notebook-spinner{width:12px;height:12px;flex:none;border:1.5px solid var(--line-strong);border-top-color:var(--accent);border-radius:50%;animation:bf-spin .8s linear infinite}
+.pg-notebook-incomplete{color:var(--warn);border-color:var(--line-strong)}
+.pg-notebook-incomplete .pg-notebook-warning{color:var(--warn)}
+@media(prefers-reduced-motion:reduce){.pg-notebook-spinner{animation:none}}
