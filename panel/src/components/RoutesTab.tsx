@@ -248,7 +248,8 @@ function RoutesWorkspace({
   const copyTimeout = useRef<number | null>(null);
   const confirmationRef = useRef<HTMLElement | null>(null);
   const hasDraft = Boolean(draft.id);
-  const isNew = hasDraft && !routes.some((route) => route.id === draft.id);
+  const savedRoute = routes.find((route) => route.id === draft.id);
+  const isNew = hasDraft && !savedRoute;
   const pickerRoutes = isNew ? [...routes, draft] : routes;
   const availableModels = models.filter(selectable);
   const getModel = (id: string) => {
@@ -864,7 +865,7 @@ function RoutesWorkspace({
               Estadísticas
             </button>
           </div>
-          {section === 'stats' && !isNew && <RouteStatistics key={draft.id} route={draft} />}
+          {section === 'stats' && savedRoute && <RouteStatistics key={savedRoute.id} route={savedRoute} />}
           <div className="rp-workspace" style={section === 'stats' && !isNew ? { display: 'none' } : undefined}>
             <section className="card rp-editor">
               <div className="rp-editor-header">
