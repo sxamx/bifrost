@@ -846,10 +846,12 @@ export async function syncProviderModels(options: {
               (field) => getByDottedPath(rec, field) !== undefined,
             ),
           });
-        if (!localWithIncompletePricing && typeof rec.id === 'string' && rec.id.trim()) {
-          rejectedIds.add(rec.id.trim());
+        if (!localWithIncompletePricing) {
+          if (typeof rec.id === 'string' && rec.id.trim()) {
+            rejectedIds.add(rec.id.trim());
+          }
+          continue;
         }
-        continue;
       }
 
       const normalized = normalizeUpstreamApiModel(providerId, rec, snapshot);

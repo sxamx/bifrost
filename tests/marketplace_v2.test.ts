@@ -36,6 +36,8 @@ describe('HU-42 — Multi-Repo Marketplace, Versioning & In-Place Manifest Updat
           if (String(input) === 'https://example.test/v1/models') {
             return Response.json({ data: [
               { id: 'unpriced' },
+              { id: 'partially-unpriced', pricing: { prompt: '0' } },
+              { id: 'partially-paid', pricing: { prompt: '1' } },
               { id: 'paid', pricing: { prompt: '1', completion: '0' } },
             ] });
           }
@@ -74,7 +76,11 @@ describe('HU-42 — Multi-Repo Marketplace, Versioning & In-Place Manifest Updat
         method: 'POST', headers,
       });
       assert.equal(detection.status, 200);
-      assert.deepEqual((await detection.json() as { models: unknown[] }).models, []);
+      assert.equal((await detection.json() as { models: unknown[] }).models.length, 2);
+      assert.deepEqual(
+        db.prepare('SELECT model_id FROM models ORDER BY model_id').all().map((row) => row.model_id),
+        ['partially-unpriced', 'unpriced'],
+      );
       const addManual = (modelId: string) => app.request('/api/providers/openrouter/manual-models', {
         method: 'POST', headers, body: JSON.stringify({ modelId }),
       });
